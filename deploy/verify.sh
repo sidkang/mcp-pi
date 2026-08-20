@@ -11,7 +11,7 @@ from mcp_pi.server import build_server, registered_tool_names
 
 cfg = load_settings(env={})
 assert cfg.host == "127.0.0.1"
-assert cfg.workspace_root == "/workspaces"
+assert cfg.workspace_root == "/workspace"
 assert cfg.port == 8765
 assert cfg.path == "/mcp"
 
@@ -25,7 +25,7 @@ test -f compose.yaml
 test -f .env.example
 grep -q 'container_name: mcp-pi' compose.yaml
 grep -q 'MCP_PI_HOST' compose.yaml
-grep -q 'MCP_PI_WORKSPACE_ROOT=/workspaces' compose.yaml || grep -q 'MCP_PI_WORKSPACE_ROOT: "/workspaces"' compose.yaml
+grep -q 'MCP_PI_WORKSPACE_ROOT=/workspace' compose.yaml || grep -q 'MCP_PI_WORKSPACE_ROOT: "/workspace"' compose.yaml
 grep -q 'external: true' compose.yaml
 if grep -qE '^[[:space:]]*ports:' compose.yaml; then
   echo "compose.yaml must not publish host ports; use Docker DNS mcp-pi:8765" >&2

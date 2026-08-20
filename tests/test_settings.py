@@ -10,7 +10,7 @@ def test_defaults_are_loopback_with_workspaces():
     assert cfg.host == "127.0.0.1"
     assert cfg.port == 8765
     assert cfg.path == "/mcp"
-    assert cfg.workspace_root == "/workspaces"
+    assert cfg.workspace_root == "/workspace"
     assert cfg.public_host is None
     assert cfg.public_origin is None
     assert cfg.oauth_enabled is False

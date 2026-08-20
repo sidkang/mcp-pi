@@ -6,14 +6,14 @@ COPY pyproject.toml README.md LICENSE ./
 COPY mcp_pi ./mcp_pi
 
 RUN pip install --no-cache-dir . \
-    && mkdir -p /workspaces
+    && mkdir -p /workspace
 
-WORKDIR /workspaces
+WORKDIR /workspace
 
 ENV MCP_PI_HOST=0.0.0.0 \
     MCP_PI_PORT=8765 \
     MCP_PI_PATH=/mcp \
-    MCP_PI_WORKSPACE_ROOT=/workspaces
+    MCP_PI_WORKSPACE_ROOT=/workspace
 
 COPY docker-entrypoint.sh /docker-entrypoint.sh
 RUN chmod 0755 /docker-entrypoint.sh

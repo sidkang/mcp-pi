@@ -1,6 +1,6 @@
 # mcp-pi operator notes
 
-You are operating inside a container workspace. Guest root is `/workspaces` (or the configured `workspace_root`).
+You are operating inside a container workspace. Guest root is `/workspace` (or the configured `workspace_root`).
 
 ## Tools
 

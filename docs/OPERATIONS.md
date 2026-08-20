@@ -28,7 +28,7 @@ Defaults:
 | Host publish | none |
 | Docker DNS | `mcp-pi:8765` |
 | MCP path | `/mcp` |
-| Workspace | `/workspaces` (bind from `${MCP_PI_HOST_WORKSPACE:-.}` or `/workspace/devs/mcp-pi` in the services stack). Do not point this at the whole guest tree if it contains gateway secrets. |
+| Workspace | `/workspace` (bind from `${MCP_PI_HOST_WORKSPACE:-.}` or `/workspace/devs` in the services stack — host `devs`, no extra `s`). |
 | Auth | OAuth 2.1 when `MCP_PI_PUBLIC_ORIGIN` is set |
 
 Tunnel origin: forward the **hostname** to `http://mcp-pi:8765` (all paths). Discovery uses `/.well-known/...`, consent is `/consent`, MCP is `/mcp`.
@@ -42,7 +42,7 @@ When `MCP_PI_PUBLIC_HOST` + `MCP_PI_PUBLIC_ORIGIN` are set:
 - Recreating the container without that variable will fail startup (public origin requires OAuth). The services stack loads `.oauth.env` automatically when the file exists.
 - mcp-pi is both Authorization Server and Resource Server (single-user).
 - Dynamic Client Registration (`/register`) is enabled for ChatGPT.
-- DCR clients, access tokens, and refresh tokens persist to `/workspaces/.oauth-clients.json` (gitignored, mode `0600`). Recreating **only** mcp-pi should keep ChatGPT's connector without a new Allow, as long as the refresh token has not expired (30 days) and ChatGPT has already completed one token exchange **after** this persist format is running. Authorization codes and in-flight consent rows stay in memory.
+- DCR clients, access tokens, and refresh tokens persist to `/workspace/.oauth-clients.json` (mode `0600`, not in git). Recreating **only** mcp-pi should keep ChatGPT's connector without a new Allow, as long as the refresh token has not expired (30 days) and ChatGPT has already completed one token exchange **after** this persist format is running. Authorization codes and in-flight consent rows stay in memory. ChatGPT refreshes access tokens by itself; the owner does not need a periodic Allow.
 
 ### ChatGPT connector form
 
@@ -63,7 +63,7 @@ Optional: `MCP_PI_OAUTH_REDIRECT_HOSTS` — comma-separated host suffixes. Defau
 
 `Dockerfile` installs the Python package at **build** time (`COPY mcp_pi` + `pip install .`). Changing `mcp_pi/` on the host does **not** update a running container and does **not** corrupt the image; the image is just stale until rebuild.
 
-`/workspaces` is a bind mount of the **guest workspace** (code ChatGPT should edit). Those files are live. That is a different tree from the installed server unless you pointed `MCP_PI_HOST_WORKSPACE` at this repo.
+`/workspace` is a bind mount of the **guest workspace** (code ChatGPT should edit). On this box that is host `devs`. Those files are live. That is a different tree from the installed server unless you pointed `MCP_PI_HOST_WORKSPACE` at this repo.
 
 ## Health
 

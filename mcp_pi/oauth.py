@@ -1,7 +1,7 @@
 """OAuth 2.1 authorization server for single-user mcp-pi.
 
 DCR clients, access tokens, and refresh tokens persist under
-``/workspaces/.oauth-clients.json`` so a container recreate keeps ChatGPT's
+``/workspace/.oauth-clients.json`` so a container recreate keeps ChatGPT's
 stored client_id and Bearer session. Authorization codes and pending consent
 rows stay in memory (one-time, short TTL).
 
@@ -59,7 +59,7 @@ MAX_PENDING_TX = 256
 CONSENT_PATH = "/consent"
 _TICKET_VERSION = 1
 _STATE_VERSION = 2
-_DEFAULT_CLIENTS_PATH = "/workspaces/.oauth-clients.json"
+_DEFAULT_CLIENTS_PATH = "/workspace/.oauth-clients.json"
 
 
 def _clients_path() -> Path:

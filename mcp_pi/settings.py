@@ -11,7 +11,7 @@ SERVICE_NAME: Final[str] = "mcp-pi"
 DEFAULT_HOST: Final[str] = "127.0.0.1"
 DEFAULT_PORT: Final[int] = 8765
 DEFAULT_PATH: Final[str] = "/mcp"
-DEFAULT_WORKSPACE_ROOT: Final[str] = "/workspaces"
+DEFAULT_WORKSPACE_ROOT: Final[str] = "/workspace"
 _ALLOWED_BIND_HOSTS: Final[frozenset[str]] = frozenset(
     {"127.0.0.1", "localhost", "::1", "0.0.0.0", "::"}
 )
