@@ -9,17 +9,19 @@ provider only stores ``code_challenge`` on AuthorizationCode objects.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import html
 import ipaddress
+import json
 import logging
 import secrets
 import threading
 import time
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from mcp.server.auth.provider import (
     AccessToken,
@@ -50,8 +52,91 @@ CONSENT_FAILURE_LIMIT = 10
 CONSENT_FAILURE_WINDOW_SECONDS = 15 * 60
 REGISTER_LIMIT = 30
 REGISTER_WINDOW_SECONDS = 15 * 60
-MAX_PENDING_TX = 64
+MAX_PENDING_TX = 256
 CONSENT_PATH = "/consent"
+_TICKET_VERSION = 1
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(text: str) -> bytes:
+    pad = "=" * ((4 - len(text) % 4) % 4)
+    return base64.urlsafe_b64decode(text + pad)
+
+
+def encode_consent_ticket(pending: _PendingConsent, *, key: bytes) -> str:
+    """Sign consent state so POST still works after a process restart."""
+    payload = {
+        "v": _TICKET_VERSION,
+        "tx": pending.tx_id,
+        "csrf": pending.csrf,
+        "cid": pending.client_id,
+        "cn": pending.client_name,
+        "ru": pending.redirect_uri,
+        "rue": pending.redirect_uri_provided_explicitly,
+        "cc": pending.code_challenge,
+        "st": pending.state,
+        "rs": pending.resource,
+        "sc": pending.scopes,
+        "iat": int(pending.created_at),
+    }
+    body = _b64url_encode(json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8"))
+    sig = hmac.new(key, body.encode("ascii"), hashlib.sha256).digest()
+    return f"{body}.{_b64url_encode(sig)}"
+
+
+def decode_consent_ticket(token: str, *, key: bytes, now: float | None = None) -> _PendingConsent | None:
+    if not token or token.count(".") != 1:
+        return None
+    body, sig_s = token.split(".", 1)
+    try:
+        sig = _b64url_decode(sig_s)
+        expected = hmac.new(key, body.encode("ascii"), hashlib.sha256).digest()
+        if not hmac.compare_digest(sig, expected):
+            return None
+        payload = json.loads(_b64url_decode(body))
+    except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("v") != _TICKET_VERSION:
+        return None
+    now = time.time() if now is None else now
+    try:
+        created = float(payload["iat"])
+        if now - created > CONSENT_TX_TTL_SECONDS:
+            return None
+        return _PendingConsent(
+            tx_id=str(payload["tx"]),
+            csrf=str(payload["csrf"]),
+            client_id=str(payload["cid"]),
+            client_name=payload.get("cn"),
+            redirect_uri=str(payload["ru"]),
+            redirect_uri_provided_explicitly=bool(payload["rue"]),
+            code_challenge=str(payload["cc"]),
+            state=payload.get("st"),
+            resource=str(payload["rs"]),
+            scopes=[str(s) for s in (payload.get("sc") or [])],
+            created_at=created,
+            ticket=token,
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def tx_from_request(request: Request, form: Any) -> str:
+    """Recover tx from form, query string, or Referer (POST-to-GET fallbacks)."""
+    tx = str(form.get("tx") or "")
+    if tx:
+        return tx
+    tx = str(request.query_params.get("tx") or "")
+    if tx:
+        return tx
+    referer = request.headers.get("referer") or request.headers.get("referrer") or ""
+    if not referer:
+        return ""
+    found = parse_qs(urlparse(referer).query).get("tx") or []
+    return str(found[0]) if found else ""
 
 
 def normalize_resource_url(url: str) -> str:
@@ -125,6 +210,7 @@ class _PendingConsent:
     resource: str
     scopes: list[str]
     created_at: float
+    ticket: str = ""
 
 
 class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, RefreshToken, AccessToken]):
@@ -152,12 +238,15 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
         self._refresh_to_access: dict[str, str] = {}
         self._consent_failures: list[float] = []
         self._register_times: list[float] = []
+        self._used_tx: dict[str, float] = {}
+        self._ticket_key = hashlib.sha256(b"mcp-pi-consent-v1|" + owner_password.encode("utf-8")).digest()
 
     def _purge_expired_locked(self, now: float | None = None) -> None:
         now = time.time() if now is None else now
         expired_pending = [k for k, v in self._pending.items() if now - v.created_at > CONSENT_TX_TTL_SECONDS]
         for key in expired_pending:
             del self._pending[key]
+        self._used_tx = {k: t for k, t in self._used_tx.items() if now - t <= CONSENT_TX_TTL_SECONDS}
         expired_codes = [k for k, v in self._auth_codes.items() if v.expires_at < now]
         for key in expired_codes:
             del self._auth_codes[key]
@@ -268,24 +357,37 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
             scopes=list(params.scopes or []),
             created_at=time.time(),
         )
+        pending.ticket = encode_consent_ticket(pending, key=self._ticket_key)
         with self._lock:
             self._purge_expired_locked()
             if len(self._pending) >= MAX_PENDING_TX:
                 oldest = min(self._pending.values(), key=lambda item: item.created_at)
                 self._pending.pop(oldest.tx_id, None)
             self._pending[tx_id] = pending
-        return f"{self.issuer}{CONSENT_PATH}?tx={tx_id}"
+        return f"{self.issuer}{CONSENT_PATH}?tx={pending.ticket}"
+
+    def _lookup_pending_locked(self, tx: str) -> _PendingConsent | None:
+        if not tx:
+            return None
+        now = time.time()
+        decoded = decode_consent_ticket(tx, key=self._ticket_key, now=now)
+        inner_id = decoded.tx_id if decoded is not None else tx
+        if inner_id in self._used_tx:
+            return None
+        mem = self._pending.get(inner_id)
+        if mem is not None:
+            if now - mem.created_at > CONSENT_TX_TTL_SECONDS:
+                self._pending.pop(inner_id, None)
+                return None
+            if not mem.ticket:
+                mem.ticket = encode_consent_ticket(mem, key=self._ticket_key)
+            return mem
+        return decoded
 
     def get_pending(self, tx_id: str) -> _PendingConsent | None:
         with self._lock:
             self._purge_expired_locked()
-            pending = self._pending.get(tx_id)
-            if pending is None:
-                return None
-            if time.time() - pending.created_at > CONSENT_TX_TTL_SECONDS:
-                self._pending.pop(tx_id, None)
-                return None
-            return pending
+            return self._lookup_pending_locked(tx_id)
 
     def complete_consent(
         self,
@@ -311,13 +413,18 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
             if len(self._consent_failures) >= CONSENT_FAILURE_LIMIT:
                 return None, "rate_limited"
 
-            pending = self._pending.get(tx_id) if tx_id else None
+            pending = self._lookup_pending_locked(tx_id)
             csrf_ok = bool(pending and self._digest_eq(pending.csrf, csrf or ""))
+            if pending is not None and not csrf and pending.ticket:
+                # Signed ticket already authenticates the request; hidden csrf
+                # may be stripped by in-app browsers. Password still required.
+                csrf_ok = True
 
             if deny:
                 if pending is None or not csrf_ok:
                     return None, "invalid"
-                self._pending.pop(tx_id, None)
+                self._pending.pop(pending.tx_id, None)
+                self._used_tx[pending.tx_id] = now
                 redirect = construct_redirect_uri(
                     pending.redirect_uri,
                     error="access_denied",
@@ -331,7 +438,8 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
                 self._record_consent_failure_locked()
                 return None, "invalid"
 
-            self._pending.pop(tx_id, None)
+            self._pending.pop(pending.tx_id, None)
+            self._used_tx[pending.tx_id] = now
             code = secrets.token_urlsafe(32)
             auth_code = AuthorizationCode(
                 code=code,
@@ -513,8 +621,8 @@ def render_consent_page(
     <div><strong>redirect_uri:</strong> {html.escape(pending.redirect_uri)}</div>
   </div>
   {err_html}
-  <form method="post" action="{html.escape(CONSENT_PATH)}" autocomplete="off">
-    <input type="hidden" name="tx" value="{html.escape(pending.tx_id)}"/>
+  <form method="post" action="{html.escape(CONSENT_PATH)}?tx={html.escape(pending.ticket or pending.tx_id)}" autocomplete="off">
+    <input type="hidden" name="tx" value="{html.escape(pending.ticket or pending.tx_id)}"/>
     <input type="hidden" name="csrf" value="{html.escape(pending.csrf)}"/>
     <label for="password">Owner password</label>
     <input id="password" name="password" type="password" autocomplete="current-password" required/>
@@ -579,11 +687,12 @@ def register_oauth_http_routes(server: Any, provider: OwnerPasswordOAuthProvider
             )
 
         form = await request.form()
-        tx = str(form.get("tx") or "")
+        tx = tx_from_request(request, form)
         csrf = str(form.get("csrf") or "")
         password = str(form.get("password") or "")
         action = str(form.get("action") or "allow")
         deny = action == "deny"
+        logger.info("event=consent_post action=%s has_tx=%s has_csrf=%s", action, "yes" if tx else "no", "yes" if csrf else "no")
 
         redirect, err = provider.complete_consent(
             tx_id=tx,

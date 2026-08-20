@@ -4,6 +4,7 @@ import base64
 import hashlib
 import re
 import secrets
+import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -333,3 +334,82 @@ def test_unknown_consent_failures_do_not_lock_owner(tmp_path: Path) -> None:
         )
         assert good.status_code == 302
         assert "code=" in good.headers["location"]
+
+
+def test_consent_post_accepts_tx_in_query_string(tmp_path: Path) -> None:
+    cfg = load_settings(env=_oauth_env(tmp_path))
+    app = build_server(cfg).streamable_http_app()
+    with TestClient(app) as client:
+        created = _register(client)
+        client_id = created.json()["client_id"]
+        _verifier, challenge = _pkce()
+        authorize = client.get(
+            "/authorize",
+            params={
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": _REDIRECT,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "state": "query-tx",
+                "resource": f"{_ORIGIN}/mcp",
+            },
+            follow_redirects=False,
+        )
+        tx = parse_qs(urlparse(authorize.headers["location"]).query)["tx"][0]
+        page = client.get(f"/consent?tx={tx}")
+        csrf = re.search(r'name="csrf" value="([^"]+)"', page.text)
+        assert csrf is not None
+        good = client.post(
+            f"/consent?tx={tx}",
+            data={"csrf": csrf.group(1), "password": _PASSWORD, "action": "allow"},
+            follow_redirects=False,
+        )
+        assert good.status_code == 302
+        assert "code=" in good.headers["location"]
+
+
+def test_signed_consent_ticket_survives_memory_loss() -> None:
+    from mcp_pi.oauth import OwnerPasswordOAuthProvider, _PendingConsent, encode_consent_ticket
+    from mcp_pi.settings import DEFAULT_OAUTH_REDIRECT_HOSTS
+
+    provider = OwnerPasswordOAuthProvider(
+        issuer=_ORIGIN,
+        resource=f"{_ORIGIN}/mcp",
+        owner_password=_PASSWORD,
+        redirect_hosts=DEFAULT_OAUTH_REDIRECT_HOSTS,
+    )
+    pending = _PendingConsent(
+        tx_id="tx1",
+        csrf="csrf1",
+        client_id="cid",
+        client_name="ChatGPT",
+        redirect_uri=_REDIRECT,
+        redirect_uri_provided_explicitly=True,
+        code_challenge="challenge",
+        state="st",
+        resource=f"{_ORIGIN}/mcp",
+        scopes=[],
+        created_at=time.time(),
+    )
+    ticket = encode_consent_ticket(pending, key=provider._ticket_key)
+    pending.ticket = ticket
+    assert provider.get_pending(ticket) is not None
+    tampered = ticket[:-2] + ("A" if ticket[-2] != "A" else "B") + ticket[-1]
+    assert provider.get_pending(tampered) is None
+    redirect, err = provider.complete_consent(
+        tx_id=ticket,
+        csrf="",
+        password=_PASSWORD,
+        deny=False,
+    )
+    assert err == ""
+    assert redirect is not None and "code=" in redirect
+    redirect2, err2 = provider.complete_consent(
+        tx_id=ticket,
+        csrf="",
+        password=_PASSWORD,
+        deny=False,
+    )
+    assert err2 == "invalid"
+    assert redirect2 is None
