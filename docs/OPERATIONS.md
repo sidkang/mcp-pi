@@ -11,6 +11,8 @@ docker compose -p services --env-file /home/dev/.compose.env \
   -f /workspace/services/compose.yml up -d --build mcp-pi
 ```
 
+The owner password is **not** in `/home/dev/.compose.env`. Compose loads the gitignored overlay `../mcp-pi/.oauth.env` via the service `env_file` (`required: false`). Create that file with `MCP_PI_OAUTH_OWNER_PASSWORD=...` (mode `0600`) before the first public start.
+
 The repo also has `compose.yaml` for a standalone project. Both use `container_name: mcp-pi` — do not run them at the same time.
 
 ```bash
@@ -36,8 +38,8 @@ Tunnel origin: forward the **hostname** to `http://mcp-pi:8765` (all paths). Dis
 When `MCP_PI_PUBLIC_HOST` + `MCP_PI_PUBLIC_ORIGIN` are set:
 
 - OAuth is **mandatory**. `MCP_PI_OAUTH_ENABLED=0` is rejected.
-- `MCP_PI_OAUTH_OWNER_PASSWORD` is required (min 16 characters). Store it only in the host env-file (e.g. `/home/dev/.compose.env`) or a gitignored overlay such as `/workspace/mcp-pi/.oauth.env`. Never commit it.
-- Recreating the container without that variable will fail startup (public origin requires OAuth). Agent overlay: `docker compose ... --env-file /home/dev/.compose.env --env-file /workspace/mcp-pi/.oauth.env`.
+- `MCP_PI_OAUTH_OWNER_PASSWORD` is required (min 16 characters). Store it only in the gitignored overlay `/workspace/mcp-pi/.oauth.env` (Compose `env_file`). Never commit it. Putting it in `/home/dev/.compose.env` does not reach this container unless you also add it to `.oauth.env`.
+- Recreating the container without that variable will fail startup (public origin requires OAuth). The services stack loads `.oauth.env` automatically when the file exists.
 - mcp-pi is both Authorization Server and Resource Server (single-user).
 - Dynamic Client Registration (`/register`) is enabled for ChatGPT.
 - Authorization codes / access / refresh tokens and DCR clients are **in-memory**. Restarting the container wipes them; ChatGPT must re-register and the owner must consent again.

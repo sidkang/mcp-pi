@@ -18,6 +18,12 @@ services:
       - no-new-privileges:true
     volumes:
       - "${MCP_PI_HOST_WORKSPACE:-.}:/workspaces"
+    # Gitignored overlay. Do not also interpolate the password in
+    # `environment:` — an empty ${MCP_PI_OAUTH_OWNER_PASSWORD} would
+    # override this file with a blank value.
+    env_file:
+      - path: .oauth.env
+        required: false
     environment:
       MCP_PI_HOST: "0.0.0.0"
       MCP_PI_PORT: "8765"
@@ -26,8 +32,6 @@ services:
       # Public Host/Origin enable OAuth (required with owner password).
       MCP_PI_PUBLIC_HOST: "${MCP_PI_PUBLIC_HOST:-box-mcp.187871.xyz}"
       MCP_PI_PUBLIC_ORIGIN: "${MCP_PI_PUBLIC_ORIGIN:-https://box-mcp.187871.xyz}"
-      # Required when PUBLIC_ORIGIN is set. No default — supply via env-file / shell.
-      MCP_PI_OAUTH_OWNER_PASSWORD: "${MCP_PI_OAUTH_OWNER_PASSWORD}"
     networks:
       - services
 

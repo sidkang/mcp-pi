@@ -64,8 +64,15 @@ docker compose build mcp-pi && docker compose up -d mcp-pi
 ```bash
 MCP_PI_PUBLIC_HOST=mcp.example.com
 MCP_PI_PUBLIC_ORIGIN=https://mcp.example.com
-MCP_PI_OAUTH_OWNER_PASSWORD=  # set a 16+ char secret via env-file; never commit it
 ```
+
+Put the owner password (16+ characters) in a gitignored `.oauth.env` next to `compose.yaml`:
+
+```bash
+MCP_PI_OAUTH_OWNER_PASSWORD=  # never commit a real value
+```
+
+Compose loads that file via `env_file`. Do not interpolate the password in the compose `environment:` mapping: an empty substitution would override the file.
 
 With a public origin, OAuth cannot be disabled. Loopback unit tests without `PUBLIC_ORIGIN` stay anonymous.
 
