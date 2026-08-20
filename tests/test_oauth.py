@@ -268,3 +268,25 @@ def test_dcr_allowlist_authorize_consent_pkce_and_mcp(tmp_path: Path):
         jail_body = jail.json()
         assert jail_body["result"].get("isError") is True
         assert "escapes" in jail_body["result"]["content"][0]["text"].lower()
+
+
+def test_redirect_host_suffix_is_not_a_prefix_bypass() -> None:
+    from mcp_pi.oauth import RegistrationError, validate_redirect_uri
+    from mcp_pi.settings import DEFAULT_OAUTH_REDIRECT_HOSTS
+
+    validate_redirect_uri(
+        "https://chatgpt.com/connector/oauth/callback",
+        allow_suffixes=DEFAULT_OAUTH_REDIRECT_HOSTS,
+    )
+    validate_redirect_uri(
+        "https://chatgpt.com/connector/oauth/callback",
+        allow_suffixes=DEFAULT_OAUTH_REDIRECT_HOSTS,
+    )
+    for uri in (
+        "https://notchatgpt.com/cb",
+        "https://chatgpt.com.evil.example/cb",
+        "http://127.chatgpt.com/cb",
+        "javascript:alert(1)",
+    ):
+        with pytest.raises(RegistrationError):
+            validate_redirect_uri(uri, allow_suffixes=DEFAULT_OAUTH_REDIRECT_HOSTS)

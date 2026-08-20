@@ -19,6 +19,7 @@ _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"127.0.0.1", "localhost", ":
 DEFAULT_OAUTH_REDIRECT_HOSTS: Final[tuple[str, ...]] = (
     "chatgpt.com",
     "platform.openai.com",
+    "openai.com",
     "chat.openai.com",
     "localhost",
     "127.0.0.1",

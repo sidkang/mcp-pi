@@ -36,7 +36,8 @@ Tunnel origin: forward the **hostname** to `http://mcp-pi:8765` (all paths). Dis
 When `MCP_PI_PUBLIC_HOST` + `MCP_PI_PUBLIC_ORIGIN` are set:
 
 - OAuth is **mandatory**. `MCP_PI_OAUTH_ENABLED=0` is rejected.
-- `MCP_PI_OAUTH_OWNER_PASSWORD` is required (min 16 characters). Store it only in the env-file (e.g. `/home/dev/.compose.env`), never in git.
+- `MCP_PI_OAUTH_OWNER_PASSWORD` is required (min 16 characters). Store it only in the host env-file (e.g. `/home/dev/.compose.env`) or a gitignored overlay such as `/workspace/mcp-pi/.oauth.env`. Never commit it.
+- Recreating the container without that variable will fail startup (public origin requires OAuth). Agent overlay: `docker compose ... --env-file /home/dev/.compose.env --env-file /workspace/mcp-pi/.oauth.env`.
 - mcp-pi is both Authorization Server and Resource Server (single-user).
 - Dynamic Client Registration (`/register`) is enabled for ChatGPT.
 - Authorization codes / access / refresh tokens and DCR clients are **in-memory**. Restarting the container wipes them; ChatGPT must re-register and the owner must consent again.

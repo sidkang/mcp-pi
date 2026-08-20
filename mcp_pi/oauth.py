@@ -9,8 +9,10 @@ provider only stores ``code_challenge`` on AuthorizationCode objects.
 """
 from __future__ import annotations
 
-import html
+import hashlib
 import hmac
+import html
+import ipaddress
 import logging
 import secrets
 import threading
@@ -46,12 +48,24 @@ REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600
 CONSENT_TX_TTL_SECONDS = 600
 CONSENT_FAILURE_LIMIT = 10
 CONSENT_FAILURE_WINDOW_SECONDS = 15 * 60
+REGISTER_LIMIT = 30
+REGISTER_WINDOW_SECONDS = 15 * 60
 CONSENT_PATH = "/consent"
 
 
 def normalize_resource_url(url: str) -> str:
     """Compare resource URLs without trailing-slash ambiguity."""
     return str(url).rstrip("/")
+
+
+def is_loopback_hostname(hostname: str) -> bool:
+    host = hostname.lower().rstrip(".")
+    if host in {"localhost", "localhost.localdomain"}:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def redirect_host_allowed(hostname: str | None, allow_suffixes: tuple[str, ...]) -> bool:
@@ -84,7 +98,7 @@ def validate_redirect_uri(uri: str, *, allow_suffixes: tuple[str, ...]) -> None:
             error="invalid_redirect_uri",
             error_description="redirect_uri host is required",
         )
-    loopback = hostname in {"localhost", "127.0.0.1", "::1"} or hostname.startswith("127.")
+    loopback = is_loopback_hostname(hostname)
     if parsed.scheme == "http" and not loopback:
         raise RegistrationError(
             error="invalid_redirect_uri",
@@ -136,6 +150,7 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
         self._access_to_refresh: dict[str, str] = {}
         self._refresh_to_access: dict[str, str] = {}
         self._consent_failures: list[float] = []
+        self._register_times: list[float] = []
 
     def _purge_expired_locked(self, now: float | None = None) -> None:
         now = time.time() if now is None else now
@@ -174,11 +189,9 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
 
     @staticmethod
     def _digest_eq(left: str, right: str) -> bool:
-        a = left.encode("utf-8")
-        b = right.encode("utf-8")
-        if len(a) != len(b):
-            hmac.compare_digest(a, a)
-            return False
+        # Hash first so compare_digest is constant-time even when lengths differ.
+        a = hashlib.sha256(left.encode("utf-8")).digest()
+        b = hashlib.sha256(right.encode("utf-8")).digest()
         return hmac.compare_digest(a, b)
 
     def _password_matches(self, provided: str) -> bool:
@@ -204,6 +217,14 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         with self._lock:
             self._purge_expired_locked()
+            now = time.time()
+            cutoff = now - REGISTER_WINDOW_SECONDS
+            self._register_times = [t for t in self._register_times if t >= cutoff]
+            if len(self._register_times) >= REGISTER_LIMIT:
+                raise RegistrationError(
+                    error="invalid_client_metadata",
+                    error_description="client registration rate limit reached",
+                )
             if len(self._clients) >= MAX_CLIENTS:
                 raise RegistrationError(
                     error="invalid_client_metadata",
@@ -212,6 +233,7 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
             for uri in client_info.redirect_uris:
                 validate_redirect_uri(str(uri), allow_suffixes=self.redirect_hosts)
             self._clients[client_info.client_id] = client_info
+            self._register_times.append(time.time())
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         redirect_uri = str(params.redirect_uri)
@@ -363,12 +385,19 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
             stored = self._refresh_tokens.get(refresh_token.token)
             if stored is None or stored.token != refresh_token.token:
                 raise TokenError(error="invalid_grant", error_description="refresh token does not exist")
+            requested = list(scopes) if scopes else list(stored.scopes)
+            extra = [scope for scope in requested if scope not in stored.scopes]
+            if extra:
+                raise TokenError(
+                    error="invalid_scope",
+                    error_description="refresh token cannot elevate scopes",
+                )
             # Rotate: drop old refresh (+ paired access).
             old_access = self._refresh_to_access.get(stored.token)
             self._forget_refresh_locked(stored.token)
             if old_access:
                 self._access_tokens.pop(old_access, None)
-            return self._issue_tokens_locked(client, scopes=list(scopes), resource=self.resource)
+            return self._issue_tokens_locked(client, scopes=requested, resource=self.resource)
 
     def _issue_tokens_locked(
         self,
@@ -443,6 +472,7 @@ def _security_headers() -> dict[str, str]:
         "X-Frame-Options": "DENY",
         "Referrer-Policy": "no-referrer",
         "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
     }
 
 
