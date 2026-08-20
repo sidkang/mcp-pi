@@ -26,7 +26,7 @@ Defaults:
 | Host publish | none |
 | Docker DNS | `mcp-pi:8765` |
 | MCP path | `/mcp` |
-| Workspace | `/workspaces` (bind from `${MCP_PI_HOST_WORKSPACE:-.}` or `/workspace/devs` in the services stack) |
+| Workspace | `/workspaces` (bind from `${MCP_PI_HOST_WORKSPACE:-.}` or `/workspace/devs/mcp-pi` in the services stack). Do not point this at the whole guest tree if it contains gateway secrets. |
 
 Tunnel origin: `http://mcp-pi:8765/mcp`.
 

@@ -10,7 +10,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError as FastMCPToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
-from .settings import SERVICE_NAME, Settings, load_settings
+from .settings import SERVICE_NAME, Settings, is_loopback_bind, load_settings
 from .tools import ToolError, bash, edit_file, health, read_file, write_file
 from .paths import PathEscapeError
 
@@ -28,8 +28,13 @@ def _load_instructions() -> str:
 def _transport_security(cfg: Settings) -> TransportSecuritySettings:
     allowed_hosts = [f"127.0.0.1:{cfg.port}", f"localhost:{cfg.port}", f"[::1]:{cfg.port}"]
     allowed_origins: list[str] = []
+    if not is_loopback_bind(cfg.host):
+        # Sibling containers (Cloudflare Tunnel origin) use Docker DNS.
+        allowed_hosts.extend(["mcp-pi", f"mcp-pi:{cfg.port}", "mcp-pi:*"])
     if cfg.public_host and cfg.public_origin:
-        allowed_hosts.extend([cfg.public_host, f"{cfg.public_host}:443"])
+        allowed_hosts.extend(
+            [cfg.public_host, f"{cfg.public_host}:443", f"{cfg.public_host}:*"]
+        )
         allowed_origins.append(cfg.public_origin)
     return TransportSecuritySettings(
         enable_dns_rebinding_protection=True,

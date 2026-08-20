@@ -12,6 +12,10 @@ services:
     image: mcp-pi:local
     container_name: mcp-pi
     restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - "${MCP_PI_HOST_WORKSPACE:-.}:/workspaces"
     environment:
