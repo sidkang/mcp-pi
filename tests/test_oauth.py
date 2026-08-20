@@ -185,7 +185,7 @@ def test_dcr_allowlist_authorize_consent_pkce_and_mcp(tmp_path: Path):
             data={"tx": tx, "csrf": csrf_value, "password": _PASSWORD, "action": "allow"},
             follow_redirects=False,
         )
-        assert good.status_code == 302
+        assert good.status_code == 303
         cb = urlparse(good.headers["location"])
         assert cb.scheme == "https"
         assert cb.netloc == "chatgpt.com"
@@ -332,7 +332,7 @@ def test_unknown_consent_failures_do_not_lock_owner(tmp_path: Path) -> None:
             data={"tx": tx, "csrf": csrf.group(1), "password": _PASSWORD, "action": "allow"},
             follow_redirects=False,
         )
-        assert good.status_code == 302
+        assert good.status_code == 303
         assert "code=" in good.headers["location"]
 
 
@@ -365,7 +365,7 @@ def test_consent_post_accepts_tx_in_query_string(tmp_path: Path) -> None:
             data={"csrf": csrf.group(1), "password": _PASSWORD, "action": "allow"},
             follow_redirects=False,
         )
-        assert good.status_code == 302
+        assert good.status_code == 303
         assert "code=" in good.headers["location"]
 
 
@@ -411,5 +411,36 @@ def test_signed_consent_ticket_survives_memory_loss() -> None:
         password=_PASSWORD,
         deny=False,
     )
-    assert err2 == "invalid"
-    assert redirect2 is None
+    assert err2 == ""
+    assert redirect2 == redirect
+
+
+def test_dcr_client_survives_process_reload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = tmp_path / "clients.json"
+    monkeypatch.setenv("MCP_PI_OAUTH_CLIENTS_PATH", str(store))
+    cfg = load_settings(env=_oauth_env(tmp_path))
+    app1 = build_server(cfg).streamable_http_app()
+    with TestClient(app1) as client:
+        created = _register(client)
+        assert created.status_code == 201
+        client_id = created.json()["client_id"]
+    assert store.is_file()
+
+    app2 = build_server(cfg).streamable_http_app()
+    with TestClient(app2) as client:
+        _verifier, challenge = _pkce()
+        authorize = client.get(
+            "/authorize",
+            params={
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": _REDIRECT,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "state": "persist",
+                "resource": f"{_ORIGIN}/mcp",
+            },
+            follow_redirects=False,
+        )
+        assert authorize.status_code == 302
+        assert "/consent?tx=" in authorize.headers["location"]

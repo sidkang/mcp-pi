@@ -1,8 +1,8 @@
-"""In-memory OAuth 2.1 authorization server for single-user mcp-pi.
+"""OAuth 2.1 authorization server for single-user mcp-pi.
 
-Clients, authorization codes, and tokens live only in process memory.
-A container restart invalidates everything; ChatGPT will Dynamic Client
-Register again and the owner must re-consent with the owner password.
+DCR clients persist under ``/workspaces/.oauth-clients.json`` so a container
+recreate does not invalidate ChatGPT's stored client_id. Authorization codes
+and tokens stay in memory; the owner must re-consent after a restart.
 
 PKCE S256 verification is performed by the MCP SDK token handler; this
 provider only stores ``code_challenge`` on AuthorizationCode objects.
@@ -16,10 +16,12 @@ import html
 import ipaddress
 import json
 import logging
+import os
 import secrets
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -37,7 +39,7 @@ from mcp.server.auth.provider import (
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from pydantic import AnyUrl
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from .settings import Settings
 
@@ -55,6 +57,11 @@ REGISTER_WINDOW_SECONDS = 15 * 60
 MAX_PENDING_TX = 256
 CONSENT_PATH = "/consent"
 _TICKET_VERSION = 1
+_DEFAULT_CLIENTS_PATH = "/workspaces/.oauth-clients.json"
+
+
+def _clients_path() -> Path:
+    return Path(os.environ.get("MCP_PI_OAUTH_CLIENTS_PATH") or _DEFAULT_CLIENTS_PATH)
 
 
 def _b64url_encode(raw: bytes) -> str:
@@ -239,7 +246,9 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
         self._consent_failures: list[float] = []
         self._register_times: list[float] = []
         self._used_tx: dict[str, float] = {}
+        self._completed_redirects: dict[str, tuple[str, float]] = {}
         self._ticket_key = hashlib.sha256(b"mcp-pi-consent-v1|" + owner_password.encode("utf-8")).digest()
+        self._load_clients_locked()
 
     def _purge_expired_locked(self, now: float | None = None) -> None:
         now = time.time() if now is None else now
@@ -247,6 +256,9 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
         for key in expired_pending:
             del self._pending[key]
         self._used_tx = {k: t for k, t in self._used_tx.items() if now - t <= CONSENT_TX_TTL_SECONDS}
+        self._completed_redirects = {
+            k: v for k, v in self._completed_redirects.items() if now - v[1] <= CONSENT_TX_TTL_SECONDS
+        }
         expired_codes = [k for k, v in self._auth_codes.items() if v.expires_at < now]
         for key in expired_codes:
             del self._auth_codes[key]
@@ -287,6 +299,52 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
     def _password_matches(self, provided: str) -> bool:
         return self._digest_eq(self._owner_password, provided or "")
 
+    def _load_clients_locked(self) -> None:
+        path = _clients_path()
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(raw, list):
+            return
+        for item in raw:
+            try:
+                client = OAuthClientInformationFull.model_validate(item)
+            except Exception:
+                continue
+            self._clients[client.client_id] = client
+        if self._clients:
+            logger.info("event=oauth_clients_loaded count=%s", len(self._clients))
+
+    def _save_clients_locked(self) -> None:
+        path = _clients_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = [client.model_dump(mode="json") for client in self._clients.values()]
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            tmp.chmod(0o600)
+            tmp.replace(path)
+        except OSError:
+            logger.warning("event=oauth_clients_persist_failed path=%s", path)
+
+    def _completed_redirect_locked(self, tx: str, now: float) -> str | None:
+        decoded = decode_consent_ticket(tx, key=self._ticket_key, now=now)
+        inner = decoded.tx_id if decoded is not None else tx
+        item = self._completed_redirects.get(inner)
+        if item is None:
+            return None
+        url, ts = item
+        if now - ts > CONSENT_TX_TTL_SECONDS:
+            self._completed_redirects.pop(inner, None)
+            return None
+        return url
+
+    def completed_redirect(self, tx: str) -> str | None:
+        with self._lock:
+            self._purge_expired_locked()
+            return self._completed_redirect_locked(tx, time.time())
+
     def _record_consent_failure_locked(self) -> None:
         now = time.time()
         self._consent_failures.append(now)
@@ -324,6 +382,7 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
                 validate_redirect_uri(str(uri), allow_suffixes=self.redirect_hosts)
             self._clients[client_info.client_id] = client_info
             self._register_times.append(time.time())
+            self._save_clients_locked()
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         redirect_uri = str(params.redirect_uri)
@@ -414,6 +473,14 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
                 return None, "rate_limited"
 
             pending = self._lookup_pending_locked(tx_id)
+            replay = self._completed_redirect_locked(tx_id, now)
+            if pending is None and replay is not None:
+                if deny:
+                    return replay, "denied" if "error=" in replay else ""
+                if not password_ok:
+                    return None, "invalid"
+                return replay, ""
+
             csrf_ok = bool(pending and self._digest_eq(pending.csrf, csrf or ""))
             if pending is not None and not csrf and pending.ticket:
                 # Signed ticket already authenticates the request; hidden csrf
@@ -430,6 +497,7 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
                     error="access_denied",
                     state=pending.state,
                 )
+                self._completed_redirects[pending.tx_id] = (redirect, now)
                 return redirect, "denied"
 
             if pending is None or not csrf_ok:
@@ -458,6 +526,7 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
                 code=code,
                 state=pending.state,
             )
+            self._completed_redirects[pending.tx_id] = (redirect, now)
             return redirect, ""
 
     async def load_authorization_code(
@@ -636,6 +705,22 @@ def render_consent_page(
 """
 
 
+def _consent_redirect(url: str) -> HTMLResponse:
+    """303 + HTML fallback: ChatGPT's in-app browser often drops POST+302."""
+    safe = html.escape(url, quote=True)
+    return HTMLResponse(
+        (
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"/>"
+            f"<meta http-equiv=\"refresh\" content=\"0;url={safe}\"/>"
+            "<title>Returning to ChatGPT</title></head><body>"
+            f"<p>Approved. <a href=\"{safe}\">Continue to ChatGPT</a></p>"
+            "</body></html>"
+        ),
+        status_code=303,
+        headers={**_security_headers(), "Location": url},
+    )
+
+
 def register_oauth_http_routes(server: Any, provider: OwnerPasswordOAuthProvider, settings: Settings) -> None:
     """Consent UI + extra well-known documents (not behind RequireAuth)."""
     from mcp.server.auth.routes import build_metadata
@@ -672,8 +757,13 @@ def register_oauth_http_routes(server: Any, provider: OwnerPasswordOAuthProvider
             tx = request.query_params.get("tx", "")
             pending = provider.get_pending(tx)
             if pending is None:
+                replay = provider.completed_redirect(tx)
+                if replay is not None:
+                    return _consent_redirect(replay)
                 return HTMLResponse(
-                    "<!DOCTYPE html><html><body><p>Invalid or expired consent request.</p></body></html>",
+                    "<!DOCTYPE html><html><body><p>Invalid or expired consent request.</p>"
+                    "<p>Return to ChatGPT and reconnect the connector so a new consent page can open.</p>"
+                    "</body></html>",
                     status_code=400,
                     headers=_security_headers(),
                 )
@@ -700,6 +790,7 @@ def register_oauth_http_routes(server: Any, provider: OwnerPasswordOAuthProvider
             password=password,
             deny=deny,
         )
+        logger.info("event=consent_post_result action=%s result=%s", action, err or "ok")
         if err == "rate_limited":
             return HTMLResponse(
                 "<!DOCTYPE html><html><body><p>Too many failed attempts. Try again later.</p></body></html>",
@@ -710,7 +801,9 @@ def register_oauth_http_routes(server: Any, provider: OwnerPasswordOAuthProvider
             pending = provider.get_pending(tx)
             if pending is None:
                 return HTMLResponse(
-                    "<!DOCTYPE html><html><body><p>Invalid or expired consent request.</p></body></html>",
+                    "<!DOCTYPE html><html><body><p>Invalid or expired consent request.</p>"
+                    "<p>Return to ChatGPT and reconnect the connector so a new consent page can open.</p>"
+                    "</body></html>",
                     status_code=400,
                     headers=_security_headers(),
                 )
@@ -720,7 +813,7 @@ def register_oauth_http_routes(server: Any, provider: OwnerPasswordOAuthProvider
                 headers=_security_headers(),
             )
         assert redirect is not None
-        return RedirectResponse(url=redirect, status_code=302, headers=_security_headers())
+        return _consent_redirect(redirect)
 
     async def _metadata_get(_request: Request, payload: dict[str, Any]) -> Response:
         return JSONResponse(payload, headers=_cors_headers())
