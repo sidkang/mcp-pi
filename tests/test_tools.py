@@ -126,3 +126,12 @@ def test_bash_timeout(tmp_path: Path):
     assert result["timed_out"] is True
     assert result["exit_code"] is None
     assert "timed out" in result["stderr"]
+
+
+def test_bash_does_not_inherit_owner_password(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("MCP_PI_OAUTH_OWNER_PASSWORD", "test-owner-password-ok")
+    monkeypatch.setenv("MCP_PI_OAUTH_OWNER_PASSWORD_FILE", "/tmp/should-not-leak")
+    result = bash(_settings(tmp_path), "printenv")
+    assert result["exit_code"] == 0
+    assert "test-owner-password-ok" not in result["stdout"]
+    assert "MCP_PI_OAUTH_OWNER_PASSWORD" not in result["stdout"]

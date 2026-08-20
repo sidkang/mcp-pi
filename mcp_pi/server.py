@@ -144,6 +144,7 @@ def registered_tool_names(server: FastMCP) -> list[str]:
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     cfg = load_settings()
+    # load_settings() already dropped the owner password from os.environ.
     if cfg.oauth_enabled:
         logger.info(
             "event=startup service=%s host=%s port=%s path=%s workspace_root=%s oauth=on issuer=%s resource=%s",

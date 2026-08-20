@@ -50,6 +50,7 @@ CONSENT_FAILURE_LIMIT = 10
 CONSENT_FAILURE_WINDOW_SECONDS = 15 * 60
 REGISTER_LIMIT = 30
 REGISTER_WINDOW_SECONDS = 15 * 60
+MAX_PENDING_TX = 64
 CONSENT_PATH = "/consent"
 
 
@@ -269,6 +270,9 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
         )
         with self._lock:
             self._purge_expired_locked()
+            if len(self._pending) >= MAX_PENDING_TX:
+                oldest = min(self._pending.values(), key=lambda item: item.created_at)
+                self._pending.pop(oldest.tx_id, None)
             self._pending[tx_id] = pending
         return f"{self.issuer}{CONSENT_PATH}?tx={tx_id}"
 
@@ -312,7 +316,6 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
 
             if deny:
                 if pending is None or not csrf_ok:
-                    self._record_consent_failure_locked()
                     return None, "invalid"
                 self._pending.pop(tx_id, None)
                 redirect = construct_redirect_uri(
@@ -322,7 +325,9 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
                 )
                 return redirect, "denied"
 
-            if pending is None or not csrf_ok or not password_ok:
+            if pending is None or not csrf_ok:
+                return None, "invalid"
+            if not password_ok:
                 self._record_consent_failure_locked()
                 return None, "invalid"
 

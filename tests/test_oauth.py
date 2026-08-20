@@ -290,3 +290,46 @@ def test_redirect_host_suffix_is_not_a_prefix_bypass() -> None:
     ):
         with pytest.raises(RegistrationError):
             validate_redirect_uri(uri, allow_suffixes=DEFAULT_OAUTH_REDIRECT_HOSTS)
+
+
+def test_unknown_consent_failures_do_not_lock_owner(tmp_path: Path) -> None:
+    cfg = load_settings(env=_oauth_env(tmp_path))
+    app = build_server(cfg).streamable_http_app()
+    with TestClient(app) as client:
+        for _ in range(20):
+            response = client.post(
+                "/consent",
+                data={"tx": "missing", "csrf": "nope", "password": "wrong-password-xx", "action": "allow"},
+                follow_redirects=False,
+            )
+            assert response.status_code in {400, 401}
+
+        created = _register(client)
+        assert created.status_code == 201
+        client_id = created.json()["client_id"]
+        verifier, challenge = _pkce()
+        authorize = client.get(
+            "/authorize",
+            params={
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": _REDIRECT,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "state": "after-spam",
+                "resource": f"{_ORIGIN}/mcp",
+            },
+            follow_redirects=False,
+        )
+        assert authorize.status_code == 302
+        tx = parse_qs(urlparse(authorize.headers["location"]).query)["tx"][0]
+        page = client.get(f"/consent?tx={tx}")
+        csrf = re.search(r'name="csrf" value="([^"]+)"', page.text)
+        assert csrf is not None
+        good = client.post(
+            "/consent",
+            data={"tx": tx, "csrf": csrf.group(1), "password": _PASSWORD, "action": "allow"},
+            follow_redirects=False,
+        )
+        assert good.status_code == 302
+        assert "code=" in good.headers["location"]

@@ -17,11 +17,19 @@ def test_defaults_are_loopback_with_workspaces():
     assert cfg.oauth_owner_password is None
 
 
-def test_all_interfaces_bind_allowed_for_docker():
-    cfg = load_settings(env={"MCP_PI_HOST": "0.0.0.0"})
+def test_all_interfaces_bind_requires_oauth():
+    with pytest.raises(SettingsError, match="non-loopback MCP_PI_HOST requires OAuth"):
+        load_settings(env={"MCP_PI_HOST": "0.0.0.0"})
+    cfg = load_settings(
+        env={
+            "MCP_PI_HOST": "0.0.0.0",
+            "MCP_PI_PUBLIC_HOST": "mcp.example.com",
+            "MCP_PI_PUBLIC_ORIGIN": "https://mcp.example.com",
+            "MCP_PI_OAUTH_OWNER_PASSWORD": _TEST_PASSWORD,
+        }
+    )
     assert cfg.host == "0.0.0.0"
-    cfg6 = load_settings(env={"MCP_PI_HOST": "::"})
-    assert cfg6.host == "::"
+    assert cfg.oauth_enabled is True
 
 
 def test_rejects_other_non_loopback_unicast():
@@ -104,3 +112,30 @@ def test_cannot_disable_oauth_when_public_origin_set():
 def test_oauth_enabled_without_public_origin_rejected():
     with pytest.raises(SettingsError, match="PUBLIC_HOST|PUBLIC_ORIGIN"):
         load_settings(env={"MCP_PI_OAUTH_ENABLED": "1", "MCP_PI_OAUTH_OWNER_PASSWORD": _TEST_PASSWORD})
+
+
+def test_process_env_password_is_scrubbed_after_load(monkeypatch):
+    import os
+
+    monkeypatch.setenv("MCP_PI_PUBLIC_HOST", "mcp.example.com")
+    monkeypatch.setenv("MCP_PI_PUBLIC_ORIGIN", "https://mcp.example.com")
+    monkeypatch.setenv("MCP_PI_OAUTH_OWNER_PASSWORD", _TEST_PASSWORD)
+    cfg = load_settings()
+    assert cfg.oauth_owner_password == _TEST_PASSWORD
+    assert "MCP_PI_OAUTH_OWNER_PASSWORD" not in os.environ
+
+
+def test_password_file_is_read_and_unlinked(tmp_path, monkeypatch):
+    import os
+
+    pwfile = tmp_path / "owner.pw"
+    pwfile.write_text(_TEST_PASSWORD, encoding="utf-8")
+    monkeypatch.setenv("MCP_PI_PUBLIC_HOST", "mcp.example.com")
+    monkeypatch.setenv("MCP_PI_PUBLIC_ORIGIN", "https://mcp.example.com")
+    monkeypatch.setenv("MCP_PI_OAUTH_OWNER_PASSWORD_FILE", str(pwfile))
+    monkeypatch.setenv("MCP_PI_OAUTH_OWNER_PASSWORD_FILE_UNLINK", "1")
+    monkeypatch.delenv("MCP_PI_OAUTH_OWNER_PASSWORD", raising=False)
+    cfg = load_settings()
+    assert cfg.oauth_owner_password == _TEST_PASSWORD
+    assert not pwfile.exists()
+    assert "MCP_PI_OAUTH_OWNER_PASSWORD_FILE" not in os.environ

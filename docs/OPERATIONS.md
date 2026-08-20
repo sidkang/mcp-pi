@@ -74,6 +74,8 @@ Process liveness: container running + TCP accept on `mcp-pi:8765` from another c
 - Bare `pip` / host run defaults to loopback `127.0.0.1` (OAuth off unless you set a public origin).
 - Compose sets `MCP_PI_HOST=0.0.0.0` so Docker DNS can reach the process.
 - Allowed bind hosts: `127.0.0.1`, `localhost`, `::1`, `0.0.0.0`, `::`.
+- Binding `0.0.0.0` / `::` **requires** OAuth (public origin + owner password). Anonymous MCP is loopback-only.
+- The container entrypoint copies the owner password into a temp file and `unset`s `MCP_PI_OAUTH_OWNER_PASSWORD` before exec. The Python process then reads and deletes that file, so `bash` / `printenv` / `/proc/1/environ` cannot recover it.
 - Do not publish `8765` on the host; use `http://mcp-pi:8765` on the `services` network.
 
 ## Public Host / Origin

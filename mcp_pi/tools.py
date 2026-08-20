@@ -11,7 +11,7 @@ from typing_extensions import TypedDict
 
 from . import __version__
 from .paths import PathEscapeError, resolve_workspace_path, workspace_root_path
-from .settings import SERVICE_NAME, Settings
+from .settings import SERVICE_NAME, Settings, subprocess_env
 
 _MAX_BASH_OUTPUT_CHARS: Final[int] = 200_000
 _MAX_BASH_TIMEOUT_SECONDS: Final[int] = 600
@@ -191,6 +191,7 @@ def bash(
         "stderr": subprocess.PIPE,
         "text": True,
         "start_new_session": True,
+        "env": subprocess_env(),
     }
     proc = subprocess.Popen(**popen_kwargs)
     timed_out = False

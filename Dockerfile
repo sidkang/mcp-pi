@@ -15,6 +15,10 @@ ENV MCP_PI_HOST=0.0.0.0 \
     MCP_PI_PATH=/mcp \
     MCP_PI_WORKSPACE_ROOT=/workspaces
 
+COPY docker-entrypoint.sh /docker-entrypoint.sh
+RUN chmod 0755 /docker-entrypoint.sh
+
 EXPOSE 8765
 
+ENTRYPOINT ["/docker-entrypoint.sh"]
 CMD ["mcp-pi"]

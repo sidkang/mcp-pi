@@ -42,6 +42,11 @@ _PASSWORD_DENYLIST: Final[frozenset[str]] = frozenset(
     }
 )
 _MIN_OWNER_PASSWORD_LEN: Final[int] = 16
+_SECRET_ENV_NAMES: Final[tuple[str, ...]] = (
+    "MCP_PI_OAUTH_OWNER_PASSWORD",
+    "MCP_PI_OAUTH_OWNER_PASSWORD_FILE",
+    "MCP_PI_OAUTH_OWNER_PASSWORD_FILE_UNLINK",
+)
 
 
 class SettingsError(ValueError):
@@ -146,7 +151,45 @@ def _parse_redirect_hosts(raw: str | None) -> tuple[str, ...]:
     return tuple(hosts)
 
 
+def scrub_secret_environ(*, environ: dict[str, str] | None = None) -> None:
+    """Drop owner-password material from a process environment mapping."""
+    target = os.environ if environ is None else environ
+    for key in _SECRET_ENV_NAMES:
+        target.pop(key, None)
+
+
+def subprocess_env() -> dict[str, str]:
+    """Environment for child processes: never inherit the owner password."""
+    env = dict(os.environ)
+    scrub_secret_environ(environ=env)
+    return env
+
+
+def _read_owner_password(raw_env: dict[str, str]) -> str | None:
+    file_path = raw_env.get("MCP_PI_OAUTH_OWNER_PASSWORD_FILE") or ""
+    if file_path:
+        text = Path(file_path).read_text(encoding="utf-8")
+        if text.endswith("\n") and "\n" not in text[:-1]:
+            text = text[:-1]
+        return text
+    return raw_env.get("MCP_PI_OAUTH_OWNER_PASSWORD")
+
+
+def _maybe_unlink_password_file(raw_env: dict[str, str]) -> None:
+    flag = (raw_env.get("MCP_PI_OAUTH_OWNER_PASSWORD_FILE_UNLINK") or "").strip().lower()
+    if flag not in {"1", "true", "yes", "on"}:
+        return
+    file_path = raw_env.get("MCP_PI_OAUTH_OWNER_PASSWORD_FILE") or ""
+    if not file_path:
+        return
+    try:
+        Path(file_path).unlink()
+    except OSError:
+        pass
+
+
 def load_settings(*, env: dict[str, str] | None = None) -> Settings:
+    from_process = env is None
     raw_env = dict(os.environ if env is None else env)
     host = _require_bind_host(raw_env.get("MCP_PI_HOST", DEFAULT_HOST), field="MCP_PI_HOST")
     try:
@@ -169,7 +212,7 @@ def load_settings(*, env: dict[str, str] | None = None) -> Settings:
     public_host, public_origin = _public_transport(raw_env)
 
     oauth_flag = _parse_bool_flag(raw_env.get("MCP_PI_OAUTH_ENABLED"))
-    password_raw = raw_env.get("MCP_PI_OAUTH_OWNER_PASSWORD")
+    password_raw = _read_owner_password(raw_env)
     redirect_hosts = _parse_redirect_hosts(raw_env.get("MCP_PI_OAUTH_REDIRECT_HOSTS"))
 
     if public_origin is not None:
@@ -196,6 +239,16 @@ def load_settings(*, env: dict[str, str] | None = None) -> Settings:
     else:
         password = None
         oauth_enabled = False
+
+    if not oauth_enabled and not is_loopback_bind(host):
+        raise SettingsError(
+            "non-loopback MCP_PI_HOST requires OAuth "
+            "(set MCP_PI_PUBLIC_ORIGIN and MCP_PI_OAUTH_OWNER_PASSWORD)"
+        )
+
+    if from_process:
+        _maybe_unlink_password_file(raw_env)
+        scrub_secret_environ()
 
     return Settings(
         host,
