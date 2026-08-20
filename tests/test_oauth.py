@@ -1,0 +1,270 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import re
+import secrets
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+from starlette.testclient import TestClient
+
+from mcp_pi.server import build_server
+from mcp_pi.settings import SettingsError, load_settings
+
+_PASSWORD = "test-owner-password-ok"
+_REDIRECT = "https://chatgpt.com/connector/oauth/callback"
+_HOST = "mcp.example.com"
+_ORIGIN = "https://mcp.example.com"
+
+
+def _oauth_env(tmp_path: Path) -> dict[str, str]:
+    return {
+        "MCP_PI_WORKSPACE_ROOT": str(tmp_path),
+        "MCP_PI_PUBLIC_HOST": _HOST,
+        "MCP_PI_PUBLIC_ORIGIN": _ORIGIN,
+        "MCP_PI_OAUTH_OWNER_PASSWORD": _PASSWORD,
+        "MCP_PI_HOST": "0.0.0.0",
+        "MCP_PI_PATH": "/mcp",
+    }
+
+
+def _pkce() -> tuple[str, str]:
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    return verifier, challenge
+
+
+def _mcp_headers(token: str | None = None) -> dict[str, str]:
+    headers = {
+        "Host": _HOST,
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _register(client: TestClient, redirect_uri: str = _REDIRECT) -> dict:
+    response = client.post(
+        "/register",
+        json={
+            "redirect_uris": [redirect_uri],
+            "token_endpoint_auth_method": "client_secret_post",
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "client_name": "ChatGPT",
+        },
+    )
+    return response
+
+
+def test_settings_oauth_rules(tmp_path: Path):
+    with pytest.raises(SettingsError, match="OAUTH_OWNER_PASSWORD"):
+        load_settings(
+            env={
+                "MCP_PI_PUBLIC_HOST": _HOST,
+                "MCP_PI_PUBLIC_ORIGIN": _ORIGIN,
+                "MCP_PI_WORKSPACE_ROOT": str(tmp_path),
+            }
+        )
+    with pytest.raises(SettingsError, match="at least 16|denylist|weak"):
+        load_settings(
+            env={
+                "MCP_PI_PUBLIC_HOST": _HOST,
+                "MCP_PI_PUBLIC_ORIGIN": _ORIGIN,
+                "MCP_PI_WORKSPACE_ROOT": str(tmp_path),
+                "MCP_PI_OAUTH_OWNER_PASSWORD": "password",
+            }
+        )
+    cfg = load_settings(env={})
+    assert cfg.oauth_enabled is False
+
+
+def test_oauth_discovery_and_anonymous_mcp_rejected(tmp_path: Path):
+    cfg = load_settings(env=_oauth_env(tmp_path))
+    app = build_server(cfg).streamable_http_app()
+    with TestClient(app) as client:
+        prm_root = client.get("/.well-known/oauth-protected-resource")
+        assert prm_root.status_code == 200
+        body = prm_root.json()
+        assert body["resource"].rstrip("/") == f"{_ORIGIN}/mcp"
+        assert any(str(s).rstrip("/") == _ORIGIN for s in body["authorization_servers"])
+
+        prm_path = client.get("/.well-known/oauth-protected-resource/mcp")
+        assert prm_path.status_code == 200
+        assert prm_path.json()["resource"].rstrip("/") == f"{_ORIGIN}/mcp"
+
+        as_meta = client.get("/.well-known/oauth-authorization-server")
+        assert as_meta.status_code == 200
+        as_body = as_meta.json()
+        assert "registration_endpoint" in as_body
+        assert "S256" in as_body["code_challenge_methods_supported"]
+
+        as_path = client.get("/.well-known/oauth-authorization-server/mcp")
+        assert as_path.status_code == 200
+        assert "S256" in as_path.json()["code_challenge_methods_supported"]
+
+        unauth = client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            headers=_mcp_headers(),
+        )
+        assert unauth.status_code == 401
+        www = unauth.headers.get("www-authenticate", "")
+        assert "resource_metadata" in www
+
+
+def test_dcr_allowlist_authorize_consent_pkce_and_mcp(tmp_path: Path):
+    (tmp_path / "ok.txt").write_text("hello\n", encoding="utf-8")
+    cfg = load_settings(env=_oauth_env(tmp_path))
+    app = build_server(cfg).streamable_http_app()
+    with TestClient(app) as client:
+        created = _register(client)
+        assert created.status_code == 201
+        client_id = created.json()["client_id"]
+        client_secret = created.json()["client_secret"]
+        assert client_id
+
+        evil = client.post(
+            "/register",
+            json={
+                "redirect_uris": ["https://evil.example/cb"],
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+            },
+        )
+        assert evil.status_code == 400
+        assert evil.json()["error"] == "invalid_redirect_uri"
+
+        verifier, challenge = _pkce()
+        state = "state-xyz"
+        authorize = client.get(
+            "/authorize",
+            params={
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": _REDIRECT,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "state": state,
+                "resource": f"{_ORIGIN}/mcp",
+            },
+            follow_redirects=False,
+        )
+        assert authorize.status_code == 302
+        location = authorize.headers["location"]
+        assert "/consent?tx=" in location
+        tx = parse_qs(urlparse(location).query)["tx"][0]
+
+        page = client.get(f"/consent?tx={tx}")
+        assert page.status_code == 200
+        assert _PASSWORD not in page.text
+        assert _REDIRECT in page.text
+        assert client_id in page.text
+        assert "ChatGPT" in page.text
+        csrf = re.search(r'name="csrf" value="([^"]+)"', page.text)
+        assert csrf is not None
+        csrf_value = csrf.group(1)
+
+        bad = client.post(
+            "/consent",
+            data={"tx": tx, "csrf": csrf_value, "password": "wrong-password-xx", "action": "allow"},
+            follow_redirects=False,
+        )
+        assert bad.status_code == 401
+        assert "code=" not in (bad.headers.get("location") or "")
+
+        page = client.get(f"/consent?tx={tx}")
+        csrf_value = re.search(r'name="csrf" value="([^"]+)"', page.text).group(1)
+        good = client.post(
+            "/consent",
+            data={"tx": tx, "csrf": csrf_value, "password": _PASSWORD, "action": "allow"},
+            follow_redirects=False,
+        )
+        assert good.status_code == 302
+        cb = urlparse(good.headers["location"])
+        assert cb.scheme == "https"
+        assert cb.netloc == "chatgpt.com"
+        q = parse_qs(cb.query)
+        code = q["code"][0]
+        assert q["state"][0] == state
+
+        bad_pkce = client.post(
+            "/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": _REDIRECT,
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "code_verifier": "not-the-real-verifier-value-xx",
+            },
+        )
+        assert bad_pkce.status_code == 400
+        assert bad_pkce.json()["error"] == "invalid_grant"
+
+        token_resp = client.post(
+            "/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": _REDIRECT,
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "code_verifier": verifier,
+            },
+        )
+        assert token_resp.status_code == 200
+        tokens = token_resp.json()
+        assert tokens.get("access_token")
+        assert tokens.get("refresh_token")
+        access = tokens["access_token"]
+
+        init = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest", "version": "0"},
+                },
+            },
+            headers=_mcp_headers(access),
+        )
+        assert init.status_code == 200
+        assert init.json()["result"]["protocolVersion"]
+
+        health = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "health", "arguments": {}},
+            },
+            headers=_mcp_headers(access),
+        )
+        assert health.status_code == 200
+        health_body = health.json()
+        assert health_body["result"]["structuredContent"]["service"] == "mcp-pi"
+
+        jail = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "read", "arguments": {"path": "../etc/passwd"}},
+            },
+            headers=_mcp_headers(access),
+        )
+        assert jail.status_code == 200
+        jail_body = jail.json()
+        assert jail_body["result"].get("isError") is True
+        assert "escapes" in jail_body["result"]["content"][0]["text"].lower()

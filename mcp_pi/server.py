@@ -6,13 +6,16 @@ import sys
 from importlib.resources import files
 from typing import Any
 
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError as FastMCPToolError
 from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import AnyHttpUrl
 
+from .oauth import build_oauth_provider, register_oauth_http_routes
+from .paths import PathEscapeError
 from .settings import SERVICE_NAME, Settings, is_loopback_bind, load_settings
 from .tools import ToolError, bash, edit_file, health, read_file, write_file
-from .paths import PathEscapeError
 
 logger = logging.getLogger(__name__)
 INSTRUCTIONS_RESOURCE = "INSTRUCTIONS.md"
@@ -49,6 +52,21 @@ def _error_text(exc: Exception) -> str:
 
 def build_server(settings: Settings | None = None) -> FastMCP:
     cfg = settings if settings is not None else load_settings()
+
+    auth_settings: AuthSettings | None = None
+    auth_provider = None
+    if cfg.oauth_enabled:
+        assert cfg.public_origin is not None
+        assert cfg.oauth_resource is not None
+        auth_provider = build_oauth_provider(cfg)
+        auth_settings = AuthSettings(
+            issuer_url=AnyHttpUrl(cfg.public_origin),
+            resource_server_url=AnyHttpUrl(cfg.oauth_resource),
+            client_registration_options=ClientRegistrationOptions(enabled=True),
+            revocation_options=RevocationOptions(enabled=True),
+            required_scopes=None,
+        )
+
     server = FastMCP(
         name=SERVICE_NAME,
         instructions=_load_instructions(),
@@ -59,7 +77,12 @@ def build_server(settings: Settings | None = None) -> FastMCP:
         json_response=True,
         log_level="WARNING",
         transport_security=_transport_security(cfg),
+        auth=auth_settings,
+        auth_server_provider=auth_provider,
     )
+
+    if auth_provider is not None:
+        register_oauth_http_routes(server, auth_provider, cfg)
 
     @server.tool(name="health", description="Return a static service health snapshot. Takes no arguments.")
     def health_tool() -> dict[str, Any]:
@@ -121,14 +144,26 @@ def registered_tool_names(server: FastMCP) -> list[str]:
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     cfg = load_settings()
-    logger.info(
-        "event=startup service=%s host=%s port=%s path=%s workspace_root=%s",
-        SERVICE_NAME,
-        cfg.host,
-        cfg.port,
-        cfg.path,
-        cfg.workspace_root,
-    )
+    if cfg.oauth_enabled:
+        logger.info(
+            "event=startup service=%s host=%s port=%s path=%s workspace_root=%s oauth=on issuer=%s resource=%s",
+            SERVICE_NAME,
+            cfg.host,
+            cfg.port,
+            cfg.path,
+            cfg.workspace_root,
+            cfg.public_origin,
+            cfg.oauth_resource,
+        )
+    else:
+        logger.info(
+            "event=startup service=%s host=%s port=%s path=%s workspace_root=%s oauth=off",
+            SERVICE_NAME,
+            cfg.host,
+            cfg.port,
+            cfg.path,
+            cfg.workspace_root,
+        )
     build_server(cfg).run(transport="streamable-http")
     return 0
 

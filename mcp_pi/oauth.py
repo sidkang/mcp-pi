@@ -1,0 +1,617 @@
+"""In-memory OAuth 2.1 authorization server for single-user mcp-pi.
+
+Clients, authorization codes, and tokens live only in process memory.
+A container restart invalidates everything; ChatGPT will Dynamic Client
+Register again and the owner must re-consent with the owner password.
+
+PKCE S256 verification is performed by the MCP SDK token handler; this
+provider only stores ``code_challenge`` on AuthorizationCode objects.
+"""
+from __future__ import annotations
+
+import html
+import hmac
+import logging
+import secrets
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlparse
+
+from mcp.server.auth.provider import (
+    AccessToken,
+    AuthorizationCode,
+    AuthorizationParams,
+    AuthorizeError,
+    OAuthAuthorizationServerProvider,
+    RefreshToken,
+    RegistrationError,
+    TokenError,
+    construct_redirect_uri,
+)
+from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from pydantic import AnyUrl
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+
+from .settings import Settings
+
+logger = logging.getLogger(__name__)
+
+MAX_CLIENTS = 256
+AUTH_CODE_TTL_SECONDS = 300
+ACCESS_TOKEN_TTL_SECONDS = 3600
+REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600
+CONSENT_TX_TTL_SECONDS = 600
+CONSENT_FAILURE_LIMIT = 10
+CONSENT_FAILURE_WINDOW_SECONDS = 15 * 60
+CONSENT_PATH = "/consent"
+
+
+def normalize_resource_url(url: str) -> str:
+    """Compare resource URLs without trailing-slash ambiguity."""
+    return str(url).rstrip("/")
+
+
+def redirect_host_allowed(hostname: str | None, allow_suffixes: tuple[str, ...]) -> bool:
+    if not hostname:
+        return False
+    host = hostname.lower().rstrip(".")
+    for suffix in allow_suffixes:
+        needle = suffix.lower().rstrip(".")
+        if host == needle or host.endswith("." + needle):
+            return True
+    return False
+
+
+def validate_redirect_uri(uri: str, *, allow_suffixes: tuple[str, ...]) -> None:
+    """Raise RegistrationError if redirect URI is not allowed."""
+    parsed = urlparse(uri)
+    if parsed.fragment:
+        raise RegistrationError(
+            error="invalid_redirect_uri",
+            error_description="redirect_uri must not contain a fragment",
+        )
+    if parsed.scheme not in ("https", "http"):
+        raise RegistrationError(
+            error="invalid_redirect_uri",
+            error_description="redirect_uri scheme must be https (or http for loopback)",
+        )
+    hostname = parsed.hostname
+    if hostname is None:
+        raise RegistrationError(
+            error="invalid_redirect_uri",
+            error_description="redirect_uri host is required",
+        )
+    loopback = hostname in {"localhost", "127.0.0.1", "::1"} or hostname.startswith("127.")
+    if parsed.scheme == "http" and not loopback:
+        raise RegistrationError(
+            error="invalid_redirect_uri",
+            error_description="http redirect_uri is only allowed for loopback hosts",
+        )
+    if not redirect_host_allowed(hostname, allow_suffixes):
+        raise RegistrationError(
+            error="invalid_redirect_uri",
+            error_description="redirect_uri host is not on the allowlist",
+        )
+
+
+@dataclass
+class _PendingConsent:
+    tx_id: str
+    csrf: str
+    client_id: str
+    client_name: str | None
+    redirect_uri: str
+    redirect_uri_provided_explicitly: bool
+    code_challenge: str
+    state: str | None
+    resource: str
+    scopes: list[str]
+    created_at: float
+
+
+class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, RefreshToken, AccessToken]):
+    """Single-user AS with owner-password consent and in-memory stores."""
+
+    def __init__(
+        self,
+        *,
+        issuer: str,
+        resource: str,
+        owner_password: str,
+        redirect_hosts: tuple[str, ...],
+    ) -> None:
+        self.issuer = issuer.rstrip("/")
+        self.resource = normalize_resource_url(resource)
+        self._owner_password = owner_password
+        self.redirect_hosts = redirect_hosts
+        self._lock = threading.RLock()
+        self._clients: dict[str, OAuthClientInformationFull] = {}
+        self._pending: dict[str, _PendingConsent] = {}
+        self._auth_codes: dict[str, AuthorizationCode] = {}
+        self._access_tokens: dict[str, AccessToken] = {}
+        self._refresh_tokens: dict[str, RefreshToken] = {}
+        self._access_to_refresh: dict[str, str] = {}
+        self._refresh_to_access: dict[str, str] = {}
+        self._consent_failures: list[float] = []
+
+    def _purge_expired_locked(self, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        expired_pending = [k for k, v in self._pending.items() if now - v.created_at > CONSENT_TX_TTL_SECONDS]
+        for key in expired_pending:
+            del self._pending[key]
+        expired_codes = [k for k, v in self._auth_codes.items() if v.expires_at < now]
+        for key in expired_codes:
+            del self._auth_codes[key]
+        expired_access = [
+            k
+            for k, v in self._access_tokens.items()
+            if v.expires_at is not None and v.expires_at < now
+        ]
+        for key in expired_access:
+            self._forget_access_locked(key)
+        expired_refresh = [
+            k
+            for k, v in self._refresh_tokens.items()
+            if v.expires_at is not None and v.expires_at < now
+        ]
+        for key in expired_refresh:
+            self._forget_refresh_locked(key)
+
+    def _forget_access_locked(self, token: str) -> None:
+        self._access_tokens.pop(token, None)
+        refresh = self._access_to_refresh.pop(token, None)
+        if refresh:
+            self._refresh_to_access.pop(refresh, None)
+
+    def _forget_refresh_locked(self, token: str) -> None:
+        self._refresh_tokens.pop(token, None)
+        access = self._refresh_to_access.pop(token, None)
+        if access:
+            self._access_to_refresh.pop(access, None)
+
+    @staticmethod
+    def _digest_eq(left: str, right: str) -> bool:
+        a = left.encode("utf-8")
+        b = right.encode("utf-8")
+        if len(a) != len(b):
+            hmac.compare_digest(a, a)
+            return False
+        return hmac.compare_digest(a, b)
+
+    def _password_matches(self, provided: str) -> bool:
+        return self._digest_eq(self._owner_password, provided or "")
+
+    def _record_consent_failure_locked(self) -> None:
+        now = time.time()
+        self._consent_failures.append(now)
+        cutoff = now - CONSENT_FAILURE_WINDOW_SECONDS
+        self._consent_failures = [t for t in self._consent_failures if t >= cutoff]
+
+    def consent_rate_limited(self) -> bool:
+        with self._lock:
+            now = time.time()
+            cutoff = now - CONSENT_FAILURE_WINDOW_SECONDS
+            self._consent_failures = [t for t in self._consent_failures if t >= cutoff]
+            return len(self._consent_failures) >= CONSENT_FAILURE_LIMIT
+
+    async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
+        with self._lock:
+            return self._clients.get(client_id)
+
+    async def register_client(self, client_info: OAuthClientInformationFull) -> None:
+        with self._lock:
+            self._purge_expired_locked()
+            if len(self._clients) >= MAX_CLIENTS:
+                raise RegistrationError(
+                    error="invalid_client_metadata",
+                    error_description="client registration limit reached",
+                )
+            for uri in client_info.redirect_uris:
+                validate_redirect_uri(str(uri), allow_suffixes=self.redirect_hosts)
+            self._clients[client_info.client_id] = client_info
+
+    async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
+        redirect_uri = str(params.redirect_uri)
+        try:
+            validate_redirect_uri(redirect_uri, allow_suffixes=self.redirect_hosts)
+        except RegistrationError as exc:
+            raise AuthorizeError(error="invalid_request", error_description=exc.error_description) from exc
+
+        if params.resource is not None:
+            if normalize_resource_url(params.resource) != self.resource:
+                raise AuthorizeError(
+                    error="invalid_request",
+                    error_description="resource does not match this MCP server",
+                )
+            resource = self.resource
+        else:
+            resource = self.resource
+
+        tx_id = secrets.token_urlsafe(32)
+        csrf = secrets.token_urlsafe(32)
+        pending = _PendingConsent(
+            tx_id=tx_id,
+            csrf=csrf,
+            client_id=client.client_id,
+            client_name=client.client_name,
+            redirect_uri=redirect_uri,
+            redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
+            code_challenge=params.code_challenge,
+            state=params.state,
+            resource=resource,
+            scopes=list(params.scopes or []),
+            created_at=time.time(),
+        )
+        with self._lock:
+            self._purge_expired_locked()
+            self._pending[tx_id] = pending
+        return f"{self.issuer}{CONSENT_PATH}?tx={tx_id}"
+
+    def get_pending(self, tx_id: str) -> _PendingConsent | None:
+        with self._lock:
+            self._purge_expired_locked()
+            pending = self._pending.get(tx_id)
+            if pending is None:
+                return None
+            if time.time() - pending.created_at > CONSENT_TX_TTL_SECONDS:
+                self._pending.pop(tx_id, None)
+                return None
+            return pending
+
+    def complete_consent(
+        self,
+        *,
+        tx_id: str,
+        csrf: str,
+        password: str,
+        deny: bool = False,
+    ) -> tuple[str | None, str]:
+        """Validate consent POST.
+
+        Returns ``(redirect_url, error_code)`` where ``error_code`` is empty on
+        success, ``rate_limited``, ``invalid``, or ``denied``.
+        """
+        # Always spend a password compare to reduce timing oracles on missing tx.
+        password_ok = self._password_matches(password or "")
+
+        with self._lock:
+            self._purge_expired_locked()
+            now = time.time()
+            cutoff = now - CONSENT_FAILURE_WINDOW_SECONDS
+            self._consent_failures = [t for t in self._consent_failures if t >= cutoff]
+            if len(self._consent_failures) >= CONSENT_FAILURE_LIMIT:
+                return None, "rate_limited"
+
+            pending = self._pending.get(tx_id) if tx_id else None
+            csrf_ok = bool(pending and self._digest_eq(pending.csrf, csrf or ""))
+
+            if deny:
+                if pending is None or not csrf_ok:
+                    self._record_consent_failure_locked()
+                    return None, "invalid"
+                self._pending.pop(tx_id, None)
+                redirect = construct_redirect_uri(
+                    pending.redirect_uri,
+                    error="access_denied",
+                    state=pending.state,
+                )
+                return redirect, "denied"
+
+            if pending is None or not csrf_ok or not password_ok:
+                self._record_consent_failure_locked()
+                return None, "invalid"
+
+            self._pending.pop(tx_id, None)
+            code = secrets.token_urlsafe(32)
+            auth_code = AuthorizationCode(
+                code=code,
+                scopes=list(pending.scopes),
+                expires_at=time.time() + AUTH_CODE_TTL_SECONDS,
+                client_id=pending.client_id,
+                code_challenge=pending.code_challenge,
+                redirect_uri=AnyUrl(pending.redirect_uri),
+                redirect_uri_provided_explicitly=pending.redirect_uri_provided_explicitly,
+                resource=pending.resource,
+                subject="owner",
+            )
+            self._auth_codes[code] = auth_code
+            redirect = construct_redirect_uri(
+                pending.redirect_uri,
+                code=code,
+                state=pending.state,
+            )
+            return redirect, ""
+
+    async def load_authorization_code(
+        self, client: OAuthClientInformationFull, authorization_code: str
+    ) -> AuthorizationCode | None:
+        with self._lock:
+            self._purge_expired_locked()
+            code = self._auth_codes.get(authorization_code)
+            if code is None or code.client_id != client.client_id:
+                return None
+            return code
+
+    async def exchange_authorization_code(
+        self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
+    ) -> OAuthToken:
+        with self._lock:
+            stored = self._auth_codes.pop(authorization_code.code, None)
+            if stored is None or stored.code != authorization_code.code:
+                raise TokenError(error="invalid_grant", error_description="authorization code already used")
+            return self._issue_tokens_locked(client, scopes=list(stored.scopes), resource=stored.resource)
+
+    async def load_refresh_token(self, client: OAuthClientInformationFull, refresh_token: str) -> RefreshToken | None:
+        with self._lock:
+            self._purge_expired_locked()
+            token = self._refresh_tokens.get(refresh_token)
+            if token is None or token.client_id != client.client_id:
+                return None
+            return token
+
+    async def exchange_refresh_token(
+        self,
+        client: OAuthClientInformationFull,
+        refresh_token: RefreshToken,
+        scopes: list[str],
+    ) -> OAuthToken:
+        with self._lock:
+            self._purge_expired_locked()
+            stored = self._refresh_tokens.get(refresh_token.token)
+            if stored is None or stored.token != refresh_token.token:
+                raise TokenError(error="invalid_grant", error_description="refresh token does not exist")
+            # Rotate: drop old refresh (+ paired access).
+            old_access = self._refresh_to_access.get(stored.token)
+            self._forget_refresh_locked(stored.token)
+            if old_access:
+                self._access_tokens.pop(old_access, None)
+            return self._issue_tokens_locked(client, scopes=list(scopes), resource=self.resource)
+
+    def _issue_tokens_locked(
+        self,
+        client: OAuthClientInformationFull,
+        *,
+        scopes: list[str],
+        resource: str | None,
+    ) -> OAuthToken:
+        now = int(time.time())
+        access_value = secrets.token_urlsafe(32)
+        refresh_value = secrets.token_urlsafe(32)
+        access = AccessToken(
+            token=access_value,
+            client_id=client.client_id,
+            scopes=scopes,
+            expires_at=now + ACCESS_TOKEN_TTL_SECONDS,
+            resource=normalize_resource_url(resource) if resource else self.resource,
+            subject="owner",
+        )
+        refresh = RefreshToken(
+            token=refresh_value,
+            client_id=client.client_id,
+            scopes=scopes,
+            expires_at=now + REFRESH_TOKEN_TTL_SECONDS,
+            subject="owner",
+        )
+        self._access_tokens[access_value] = access
+        self._refresh_tokens[refresh_value] = refresh
+        self._access_to_refresh[access_value] = refresh_value
+        self._refresh_to_access[refresh_value] = access_value
+        return OAuthToken(
+            access_token=access_value,
+            token_type="Bearer",
+            expires_in=ACCESS_TOKEN_TTL_SECONDS,
+            scope=" ".join(scopes) if scopes else None,
+            refresh_token=refresh_value,
+        )
+
+    async def load_access_token(self, token: str) -> AccessToken | None:
+        with self._lock:
+            self._purge_expired_locked()
+            access = self._access_tokens.get(token)
+            if access is None:
+                return None
+            if access.expires_at is not None and access.expires_at < time.time():
+                self._forget_access_locked(token)
+                return None
+            if access.resource and normalize_resource_url(access.resource) != self.resource:
+                return None
+            return access
+
+    async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
+        with self._lock:
+            if isinstance(token, AccessToken):
+                refresh = self._access_to_refresh.get(token.token)
+                self._forget_access_locked(token.token)
+                if refresh:
+                    self._refresh_tokens.pop(refresh, None)
+                    self._refresh_to_access.pop(refresh, None)
+            else:
+                access = self._refresh_to_access.get(token.token)
+                self._forget_refresh_locked(token.token)
+                if access:
+                    self._access_tokens.pop(access, None)
+                    self._access_to_refresh.pop(access, None)
+
+
+def _security_headers() -> dict[str, str]:
+    return {
+        "Cache-Control": "no-store",
+        "Pragma": "no-cache",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff",
+    }
+
+
+def render_consent_page(
+    pending: _PendingConsent,
+    *,
+    error: str | None = None,
+) -> str:
+    client_label = pending.client_name or "(unnamed client)"
+    err_html = f'<p class="err">{html.escape(error)}</p>' if error else ""
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>mcp-pi owner consent</title>
+  <style>
+    body {{ font-family: ui-sans-serif, system-ui, sans-serif; margin: 2rem; max-width: 36rem; }}
+    label {{ display: block; margin: 1rem 0 0.25rem; }}
+    input[type=password] {{ width: 100%; padding: 0.5rem; box-sizing: border-box; }}
+    .meta {{ background: #f4f4f5; padding: 0.75rem; word-break: break-all; }}
+    .err {{ color: #b91c1c; }}
+    .actions {{ margin-top: 1.25rem; display: flex; gap: 0.75rem; }}
+    button {{ padding: 0.5rem 1rem; }}
+  </style>
+</head>
+<body>
+  <h1>mcp-pi owner consent</h1>
+  <p>Approve this OAuth client only if you recognize the redirect target.</p>
+  <div class="meta">
+    <div><strong>client_name:</strong> {html.escape(client_label)}</div>
+    <div><strong>client_id:</strong> {html.escape(pending.client_id)}</div>
+    <div><strong>redirect_uri:</strong> {html.escape(pending.redirect_uri)}</div>
+  </div>
+  {err_html}
+  <form method="post" action="{html.escape(CONSENT_PATH)}" autocomplete="off">
+    <input type="hidden" name="tx" value="{html.escape(pending.tx_id)}"/>
+    <input type="hidden" name="csrf" value="{html.escape(pending.csrf)}"/>
+    <label for="password">Owner password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required/>
+    <div class="actions">
+      <button type="submit" name="action" value="allow">Allow</button>
+      <button type="submit" name="action" value="deny">Deny</button>
+    </div>
+  </form>
+</body>
+</html>
+"""
+
+
+def register_oauth_http_routes(server: Any, provider: OwnerPasswordOAuthProvider, settings: Settings) -> None:
+    """Consent UI + extra well-known documents (not behind RequireAuth)."""
+    from mcp.server.auth.routes import build_metadata
+    from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOptions
+    from mcp.shared.auth import ProtectedResourceMetadata
+    from pydantic import AnyHttpUrl
+
+    assert settings.public_origin is not None
+    assert settings.oauth_resource is not None
+
+    as_metadata = build_metadata(
+        AnyHttpUrl(settings.public_origin),
+        None,
+        ClientRegistrationOptions(enabled=True),
+        RevocationOptions(enabled=True),
+    )
+    prm = ProtectedResourceMetadata(
+        resource=AnyHttpUrl(settings.oauth_resource),
+        authorization_servers=[AnyHttpUrl(settings.public_origin)],
+        scopes_supported=None,
+    )
+
+    def _cors_headers() -> dict[str, str]:
+        return {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, OPTIONS",
+            "Access-Control-Allow-Headers": "*",
+            "Cache-Control": "public, max-age=3600",
+        }
+
+    @server.custom_route(CONSENT_PATH, methods=["GET", "POST"])
+    async def consent(request: Request) -> Response:
+        if request.method == "GET":
+            tx = request.query_params.get("tx", "")
+            pending = provider.get_pending(tx)
+            if pending is None:
+                return HTMLResponse(
+                    "<!DOCTYPE html><html><body><p>Invalid or expired consent request.</p></body></html>",
+                    status_code=400,
+                    headers=_security_headers(),
+                )
+            return HTMLResponse(render_consent_page(pending), headers=_security_headers())
+
+        if provider.consent_rate_limited():
+            return HTMLResponse(
+                "<!DOCTYPE html><html><body><p>Too many failed attempts. Try again later.</p></body></html>",
+                status_code=429,
+                headers=_security_headers(),
+            )
+
+        form = await request.form()
+        tx = str(form.get("tx") or "")
+        csrf = str(form.get("csrf") or "")
+        password = str(form.get("password") or "")
+        action = str(form.get("action") or "allow")
+        deny = action == "deny"
+
+        redirect, err = provider.complete_consent(
+            tx_id=tx,
+            csrf=csrf,
+            password=password,
+            deny=deny,
+        )
+        if err == "rate_limited":
+            return HTMLResponse(
+                "<!DOCTYPE html><html><body><p>Too many failed attempts. Try again later.</p></body></html>",
+                status_code=429,
+                headers=_security_headers(),
+            )
+        if err == "invalid":
+            pending = provider.get_pending(tx)
+            if pending is None:
+                return HTMLResponse(
+                    "<!DOCTYPE html><html><body><p>Invalid or expired consent request.</p></body></html>",
+                    status_code=400,
+                    headers=_security_headers(),
+                )
+            return HTMLResponse(
+                render_consent_page(pending, error="Authorization failed."),
+                status_code=401,
+                headers=_security_headers(),
+            )
+        assert redirect is not None
+        return RedirectResponse(url=redirect, status_code=302, headers=_security_headers())
+
+    async def _metadata_get(_request: Request, payload: dict[str, Any]) -> Response:
+        return JSONResponse(payload, headers=_cors_headers())
+
+    async def _metadata_options(_request: Request) -> Response:
+        return Response(status_code=204, headers=_cors_headers())
+
+    prm_payload = prm.model_dump(mode="json", exclude_none=True)
+    as_payload = as_metadata.model_dump(mode="json", exclude_none=True)
+
+    @server.custom_route("/.well-known/oauth-protected-resource", methods=["GET", "OPTIONS"])
+    async def prm_root(request: Request) -> Response:
+        if request.method == "OPTIONS":
+            return await _metadata_options(request)
+        return await _metadata_get(request, prm_payload)
+
+    # RFC 8414 path-aware AS metadata (in addition to SDK's site-root AS metadata).
+    @server.custom_route("/.well-known/oauth-authorization-server/mcp", methods=["GET", "OPTIONS"])
+    async def as_path(request: Request) -> Response:
+        if request.method == "OPTIONS":
+            return await _metadata_options(request)
+        return await _metadata_get(request, as_payload)
+
+    # Silence unused-logger warning if nothing else logs here in some builds.
+    logger.debug("oauth http routes registered issuer=%s resource=%s", provider.issuer, provider.resource)
+
+
+def build_oauth_provider(settings: Settings) -> OwnerPasswordOAuthProvider:
+    if not settings.oauth_enabled:
+        raise RuntimeError("build_oauth_provider called while oauth disabled")
+    if not settings.public_origin or not settings.oauth_resource or not settings.oauth_owner_password:
+        raise RuntimeError("oauth settings incomplete")
+    return OwnerPasswordOAuthProvider(
+        issuer=settings.public_origin,
+        resource=settings.oauth_resource,
+        owner_password=settings.oauth_owner_password,
+        redirect_hosts=settings.oauth_redirect_hosts,
+    )

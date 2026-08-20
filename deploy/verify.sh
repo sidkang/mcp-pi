@@ -31,6 +31,19 @@ if grep -qE '^[[:space:]]*ports:' compose.yaml; then
   echo "compose.yaml must not publish host ports; use Docker DNS mcp-pi:8765" >&2
   exit 1
 fi
+grep -q 'MCP_PI_OAUTH_OWNER_PASSWORD' compose.yaml
+# Compose must reference the env var, never embed a literal password assignment.
+if grep -qE 'MCP_PI_OAUTH_OWNER_PASSWORD:[[:space:]]*["'\''][^"$\{]' compose.yaml; then
+  echo "compose.yaml must not hardcode MCP_PI_OAUTH_OWNER_PASSWORD" >&2
+  exit 1
+fi
+if [[ -f ../services/compose.yml ]]; then
+  grep -q 'MCP_PI_OAUTH_OWNER_PASSWORD' ../services/compose.yml
+  if grep -qE 'MCP_PI_OAUTH_OWNER_PASSWORD:[[:space:]]*["'\''][^"$\{]' ../services/compose.yml; then
+    echo "services/compose.yml must not hardcode MCP_PI_OAUTH_OWNER_PASSWORD" >&2
+    exit 1
+  fi
+fi
 echo "docker_files=PASS"
 
 if python -c 'import pytest, mcp' >/dev/null 2>&1; then

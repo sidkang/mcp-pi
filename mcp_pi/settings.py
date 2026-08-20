@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 from urllib.parse import urlsplit
@@ -16,6 +16,31 @@ _ALLOWED_BIND_HOSTS: Final[frozenset[str]] = frozenset(
     {"127.0.0.1", "localhost", "::1", "0.0.0.0", "::"}
 )
 _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"127.0.0.1", "localhost", "::1"})
+DEFAULT_OAUTH_REDIRECT_HOSTS: Final[tuple[str, ...]] = (
+    "chatgpt.com",
+    "platform.openai.com",
+    "chat.openai.com",
+    "localhost",
+    "127.0.0.1",
+)
+_PASSWORD_DENYLIST: Final[frozenset[str]] = frozenset(
+    {
+        "password",
+        "passwordpassword",
+        "owner",
+        "ownerpassword",
+        "mcp-pi",
+        "mcp_pi",
+        "changeme",
+        "changemechangeme",
+        "secret",
+        "secretsecret",
+        "admin",
+        "adminadmin",
+        "1234567890123456",
+    }
+)
+_MIN_OWNER_PASSWORD_LEN: Final[int] = 16
 
 
 class SettingsError(ValueError):
@@ -30,6 +55,16 @@ class Settings:
     workspace_root: str
     public_host: str | None = None
     public_origin: str | None = None
+    oauth_enabled: bool = False
+    oauth_redirect_hosts: tuple[str, ...] = DEFAULT_OAUTH_REDIRECT_HOSTS
+    # Secret stays off repr / logs; only populated when oauth_enabled.
+    oauth_owner_password: str | None = field(default=None, repr=False)
+
+    @property
+    def oauth_resource(self) -> str | None:
+        if not self.oauth_enabled or not self.public_origin:
+            return None
+        return f"{self.public_origin.rstrip('/')}{self.path}"
 
 
 def _require_bind_host(host: str, *, field: str) -> str:
@@ -67,6 +102,49 @@ def _public_transport(raw_env: dict[str, str]) -> tuple[str | None, str | None]:
     return host, origin.rstrip("/")
 
 
+def _parse_bool_flag(raw: str | None) -> bool | None:
+    if raw is None or raw == "":
+        return None
+    value = raw.strip().lower()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    raise SettingsError("MCP_PI_OAUTH_ENABLED must be 0/1 (or true/false)")
+
+
+def _validate_owner_password(password: str, *, public_host: str | None) -> str:
+    cleaned = password.strip()
+    if cleaned != password or not cleaned:
+        raise SettingsError("MCP_PI_OAUTH_OWNER_PASSWORD must be non-empty without surrounding whitespace")
+    if len(cleaned) < _MIN_OWNER_PASSWORD_LEN:
+        raise SettingsError(
+            f"MCP_PI_OAUTH_OWNER_PASSWORD must be at least {_MIN_OWNER_PASSWORD_LEN} characters"
+        )
+    lowered = cleaned.lower()
+    if lowered in _PASSWORD_DENYLIST:
+        raise SettingsError("MCP_PI_OAUTH_OWNER_PASSWORD is too weak (denylist)")
+    if public_host and lowered == public_host.lower():
+        raise SettingsError("MCP_PI_OAUTH_OWNER_PASSWORD must not equal the public host")
+    return cleaned
+
+
+def _parse_redirect_hosts(raw: str | None) -> tuple[str, ...]:
+    if raw is None or raw.strip() == "":
+        return DEFAULT_OAUTH_REDIRECT_HOSTS
+    hosts: list[str] = []
+    for part in raw.split(","):
+        host = part.strip().lower()
+        if not host:
+            continue
+        if any(ch in host for ch in "/:@?#") or host.startswith("."):
+            raise SettingsError("MCP_PI_OAUTH_REDIRECT_HOSTS entries must be bare host suffixes")
+        hosts.append(host)
+    if not hosts:
+        raise SettingsError("MCP_PI_OAUTH_REDIRECT_HOSTS must list at least one host suffix")
+    return tuple(hosts)
+
+
 def load_settings(*, env: dict[str, str] | None = None) -> Settings:
     raw_env = dict(os.environ if env is None else env)
     host = _require_bind_host(raw_env.get("MCP_PI_HOST", DEFAULT_HOST), field="MCP_PI_HOST")
@@ -88,7 +166,47 @@ def load_settings(*, env: dict[str, str] | None = None) -> Settings:
         field="MCP_PI_WORKSPACE_ROOT",
     )
     public_host, public_origin = _public_transport(raw_env)
-    return Settings(host, port, path, workspace_root, public_host, public_origin)
+
+    oauth_flag = _parse_bool_flag(raw_env.get("MCP_PI_OAUTH_ENABLED"))
+    password_raw = raw_env.get("MCP_PI_OAUTH_OWNER_PASSWORD")
+    redirect_hosts = _parse_redirect_hosts(raw_env.get("MCP_PI_OAUTH_REDIRECT_HOSTS"))
+
+    if public_origin is not None:
+        # Public MCP must never be anonymous.
+        if oauth_flag is False:
+            raise SettingsError(
+                "MCP_PI_OAUTH_ENABLED=0 is not allowed when MCP_PI_PUBLIC_ORIGIN is set"
+            )
+        if not password_raw:
+            raise SettingsError(
+                "MCP_PI_OAUTH_OWNER_PASSWORD is required when MCP_PI_PUBLIC_ORIGIN is set"
+            )
+        password = _validate_owner_password(password_raw, public_host=public_host)
+        oauth_enabled = True
+    elif oauth_flag is True:
+        raise SettingsError(
+            "MCP_PI_OAUTH_ENABLED=1 requires MCP_PI_PUBLIC_HOST and MCP_PI_PUBLIC_ORIGIN"
+        )
+    elif password_raw:
+        # Password without public origin / explicit enable is a misconfiguration.
+        raise SettingsError(
+            "MCP_PI_OAUTH_OWNER_PASSWORD requires MCP_PI_PUBLIC_ORIGIN (OAuth issuer must be public HTTPS)"
+        )
+    else:
+        password = None
+        oauth_enabled = False
+
+    return Settings(
+        host,
+        port,
+        path,
+        workspace_root,
+        public_host,
+        public_origin,
+        oauth_enabled,
+        redirect_hosts,
+        password,
+    )
 
 
 def is_loopback_bind(host: str) -> bool:

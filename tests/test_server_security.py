@@ -15,6 +15,7 @@ def test_configured_public_origin_only_extends_transport_allowlist():
             "MCP_PI_PUBLIC_HOST": "mcp.example.com",
             "MCP_PI_PUBLIC_ORIGIN": "https://mcp.example.com",
             "MCP_PI_HOST": "0.0.0.0",
+            "MCP_PI_OAUTH_OWNER_PASSWORD": "test-owner-password-ok",
         }
     )
     security = _transport_security(cfg)
@@ -23,6 +24,7 @@ def test_configured_public_origin_only_extends_transport_allowlist():
     assert "mcp-pi" in security.allowed_hosts
     assert security.allowed_origins == ["https://mcp.example.com"]
     assert cfg.host == "0.0.0.0"
+    assert cfg.oauth_enabled is True
 
 
 def test_loopback_bind_does_not_allow_docker_dns_host():

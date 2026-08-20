@@ -2,6 +2,8 @@ import pytest
 
 from mcp_pi.settings import SettingsError, load_settings
 
+_TEST_PASSWORD = "test-owner-password-ok"
+
 
 def test_defaults_are_loopback_with_workspaces():
     cfg = load_settings(env={})
@@ -11,6 +13,8 @@ def test_defaults_are_loopback_with_workspaces():
     assert cfg.workspace_root == "/workspaces"
     assert cfg.public_host is None
     assert cfg.public_origin is None
+    assert cfg.oauth_enabled is False
+    assert cfg.oauth_owner_password is None
 
 
 def test_all_interfaces_bind_allowed_for_docker():
@@ -42,13 +46,61 @@ def test_public_host_and_origin_must_be_paired_and_https():
         )
 
 
-def test_public_origin_pair_is_accepted_but_does_not_change_bind():
+def test_public_origin_requires_owner_password_and_enables_oauth():
+    with pytest.raises(SettingsError, match="OAUTH_OWNER_PASSWORD"):
+        load_settings(
+            env={
+                "MCP_PI_PUBLIC_HOST": "mcp.example.com",
+                "MCP_PI_PUBLIC_ORIGIN": "https://mcp.example.com",
+            }
+        )
     cfg = load_settings(
         env={
             "MCP_PI_PUBLIC_HOST": "mcp.example.com",
             "MCP_PI_PUBLIC_ORIGIN": "https://mcp.example.com",
+            "MCP_PI_OAUTH_OWNER_PASSWORD": _TEST_PASSWORD,
         }
     )
     assert cfg.host == "127.0.0.1"
     assert cfg.public_host == "mcp.example.com"
     assert cfg.public_origin == "https://mcp.example.com"
+    assert cfg.oauth_enabled is True
+    assert cfg.oauth_resource == "https://mcp.example.com/mcp"
+    assert cfg.oauth_owner_password == _TEST_PASSWORD
+    assert "oauth_owner_password" not in repr(cfg)
+
+
+def test_weak_owner_password_rejected():
+    with pytest.raises(SettingsError, match="at least 16|denylist|weak"):
+        load_settings(
+            env={
+                "MCP_PI_PUBLIC_HOST": "mcp.example.com",
+                "MCP_PI_PUBLIC_ORIGIN": "https://mcp.example.com",
+                "MCP_PI_OAUTH_OWNER_PASSWORD": "short",
+            }
+        )
+    with pytest.raises(SettingsError, match="denylist|weak"):
+        load_settings(
+            env={
+                "MCP_PI_PUBLIC_HOST": "mcp.example.com",
+                "MCP_PI_PUBLIC_ORIGIN": "https://mcp.example.com",
+                "MCP_PI_OAUTH_OWNER_PASSWORD": "changemechangeme",
+            }
+        )
+
+
+def test_cannot_disable_oauth_when_public_origin_set():
+    with pytest.raises(SettingsError, match="OAUTH_ENABLED=0"):
+        load_settings(
+            env={
+                "MCP_PI_PUBLIC_HOST": "mcp.example.com",
+                "MCP_PI_PUBLIC_ORIGIN": "https://mcp.example.com",
+                "MCP_PI_OAUTH_OWNER_PASSWORD": _TEST_PASSWORD,
+                "MCP_PI_OAUTH_ENABLED": "0",
+            }
+        )
+
+
+def test_oauth_enabled_without_public_origin_rejected():
+    with pytest.raises(SettingsError, match="PUBLIC_HOST|PUBLIC_ORIGIN"):
+        load_settings(env={"MCP_PI_OAUTH_ENABLED": "1", "MCP_PI_OAUTH_OWNER_PASSWORD": _TEST_PASSWORD})

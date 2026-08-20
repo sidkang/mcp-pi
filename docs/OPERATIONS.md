@@ -8,7 +8,7 @@ On this box, start it with the gateway stack:
 
 ```bash
 docker compose -p services --env-file /home/dev/.compose.env \
-  -f /workspace/services/compose.yml up -d mcp-pi
+  -f /workspace/services/compose.yml up -d --build mcp-pi
 ```
 
 The repo also has `compose.yaml` for a standalone project. Both use `container_name: mcp-pi` — do not run them at the same time.
@@ -27,8 +27,34 @@ Defaults:
 | Docker DNS | `mcp-pi:8765` |
 | MCP path | `/mcp` |
 | Workspace | `/workspaces` (bind from `${MCP_PI_HOST_WORKSPACE:-.}` or `/workspace/devs/mcp-pi` in the services stack). Do not point this at the whole guest tree if it contains gateway secrets. |
+| Auth | OAuth 2.1 when `MCP_PI_PUBLIC_ORIGIN` is set |
 
-Tunnel origin: `http://mcp-pi:8765/mcp`.
+Tunnel origin: forward the **hostname** to `http://mcp-pi:8765` (all paths). Discovery uses `/.well-known/...`, consent is `/consent`, MCP is `/mcp`.
+
+## OAuth (owner password + DCR)
+
+When `MCP_PI_PUBLIC_HOST` + `MCP_PI_PUBLIC_ORIGIN` are set:
+
+- OAuth is **mandatory**. `MCP_PI_OAUTH_ENABLED=0` is rejected.
+- `MCP_PI_OAUTH_OWNER_PASSWORD` is required (min 16 characters). Store it only in the env-file (e.g. `/home/dev/.compose.env`), never in git.
+- mcp-pi is both Authorization Server and Resource Server (single-user).
+- Dynamic Client Registration (`/register`) is enabled for ChatGPT.
+- Authorization codes / access / refresh tokens and DCR clients are **in-memory**. Restarting the container wipes them; ChatGPT must re-register and the owner must consent again.
+
+### ChatGPT connector form
+
+| Field | Value |
+| --- | --- |
+| Server URL | `https://<public-host>/mcp` |
+| Authentication | OAuth |
+| Client ID | empty (DCR) |
+| Client Secret | empty (ChatGPT stores whatever DCR returns) |
+
+Browser flow: ChatGPT → `/authorize` → `/consent` (enter owner password) → redirect back with `code` → `/token` (PKCE S256).
+
+Do **not** put Cloudflare Access (or similar interactive edge auth) in front of the MCP hostname. ChatGPT's backend client cannot complete that challenge; OAuth on mcp-pi is the gate.
+
+Optional: `MCP_PI_OAUTH_REDIRECT_HOSTS` — comma-separated host suffixes. Defaults include `chatgpt.com`, `platform.openai.com`, `chat.openai.com`, `localhost`, `127.0.0.1`.
 
 ## Image vs workspace mount
 
@@ -38,20 +64,20 @@ Tunnel origin: `http://mcp-pi:8765/mcp`.
 
 ## Health
 
-Call the `health` MCP tool for a static snapshot (`service`, `version`, `status`, `timestamp_utc`, `workspace_root`).
+Call the `health` MCP tool for a static snapshot (`service`, `version`, `status`, `timestamp_utc`, `workspace_root`). Without a Bearer token on a public deployment, `/mcp` returns **401**.
 
 Process liveness: container running + TCP accept on `mcp-pi:8765` from another container on `services`.
 
 ## Bind rules
 
-- Bare `pip` / host run defaults to loopback `127.0.0.1`.
+- Bare `pip` / host run defaults to loopback `127.0.0.1` (OAuth off unless you set a public origin).
 - Compose sets `MCP_PI_HOST=0.0.0.0` so Docker DNS can reach the process.
 - Allowed bind hosts: `127.0.0.1`, `localhost`, `::1`, `0.0.0.0`, `::`.
 - Do not publish `8765` on the host; use `http://mcp-pi:8765` on the `services` network.
 
 ## Public Host / Origin
 
-`MCP_PI_PUBLIC_HOST` + `MCP_PI_PUBLIC_ORIGIN` (paired, HTTPS) extend FastMCP's Host/Origin allowlist so the tunnel's public hostname is not rejected by DNS-rebinding protection. They are **not** authentication. Set these to the hostname Cloudflare presents.
+`MCP_PI_PUBLIC_HOST` + `MCP_PI_PUBLIC_ORIGIN` (paired, HTTPS) extend FastMCP's Host/Origin allowlist **and** enable OAuth. The allowlist alone is **not** authentication; Bearer tokens are.
 
 ## Shell note
 
