@@ -9,3 +9,5 @@ build/
 *.env
 !.env.example
 .oauth-clients.json
+.oauth-clients.json.tmp
+.oauth-clients.tmp

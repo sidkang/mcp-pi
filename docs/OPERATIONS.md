@@ -42,7 +42,7 @@ When `MCP_PI_PUBLIC_HOST` + `MCP_PI_PUBLIC_ORIGIN` are set:
 - Recreating the container without that variable will fail startup (public origin requires OAuth). The services stack loads `.oauth.env` automatically when the file exists.
 - mcp-pi is both Authorization Server and Resource Server (single-user).
 - Dynamic Client Registration (`/register`) is enabled for ChatGPT.
-- Authorization codes / access / refresh tokens stay **in-memory**. Restarting the container wipes tokens; the owner must consent again. DCR clients are persisted to `/workspaces/.oauth-clients.json` (gitignored) so ChatGPT can keep the same client_id across recreates.
+- DCR clients, access tokens, and refresh tokens persist to `/workspaces/.oauth-clients.json` (gitignored, mode `0600`). Recreating **only** mcp-pi should keep ChatGPT's connector without a new Allow, as long as the refresh token has not expired (30 days) and ChatGPT has already completed one token exchange **after** this persist format is running. Authorization codes and in-flight consent rows stay in memory.
 
 ### ChatGPT connector form
 

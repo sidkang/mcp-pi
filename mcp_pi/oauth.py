@@ -1,8 +1,9 @@
 """OAuth 2.1 authorization server for single-user mcp-pi.
 
-DCR clients persist under ``/workspaces/.oauth-clients.json`` so a container
-recreate does not invalidate ChatGPT's stored client_id. Authorization codes
-and tokens stay in memory; the owner must re-consent after a restart.
+DCR clients, access tokens, and refresh tokens persist under
+``/workspaces/.oauth-clients.json`` so a container recreate keeps ChatGPT's
+stored client_id and Bearer session. Authorization codes and pending consent
+rows stay in memory (one-time, short TTL).
 
 PKCE S256 verification is performed by the MCP SDK token handler; this
 provider only stores ``code_challenge`` on AuthorizationCode objects.
@@ -57,11 +58,46 @@ REGISTER_WINDOW_SECONDS = 15 * 60
 MAX_PENDING_TX = 256
 CONSENT_PATH = "/consent"
 _TICKET_VERSION = 1
+_STATE_VERSION = 2
 _DEFAULT_CLIENTS_PATH = "/workspaces/.oauth-clients.json"
 
 
 def _clients_path() -> Path:
     return Path(os.environ.get("MCP_PI_OAUTH_CLIENTS_PATH") or _DEFAULT_CLIENTS_PATH)
+
+
+def _dump_access_token(token: AccessToken) -> dict[str, Any]:
+    data = token.model_dump(mode="json")
+    data.pop("claims", None)
+    return data
+
+
+def _dump_refresh_token(token: RefreshToken) -> dict[str, Any]:
+    return token.model_dump(mode="json")
+
+
+def _load_access_token(item: object, *, now: float) -> AccessToken | None:
+    if not isinstance(item, dict):
+        return None
+    try:
+        token = AccessToken.model_validate(item)
+    except Exception:
+        return None
+    if token.expires_at is not None and token.expires_at < now:
+        return None
+    return token
+
+
+def _load_refresh_token(item: object, *, now: float) -> RefreshToken | None:
+    if not isinstance(item, dict):
+        return None
+    try:
+        token = RefreshToken.model_validate(item)
+    except Exception:
+        return None
+    if token.expires_at is not None and token.expires_at < now:
+        return None
+    return token
 
 
 def _b64url_encode(raw: bytes) -> str:
@@ -221,7 +257,7 @@ class _PendingConsent:
 
 
 class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, RefreshToken, AccessToken]):
-    """Single-user AS with owner-password consent and in-memory stores."""
+    """Single-user AS with owner-password consent and a gitignored state file."""
 
     def __init__(
         self,
@@ -248,9 +284,11 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
         self._used_tx: dict[str, float] = {}
         self._completed_redirects: dict[str, tuple[str, float]] = {}
         self._ticket_key = hashlib.sha256(b"mcp-pi-consent-v1|" + owner_password.encode("utf-8")).digest()
-        self._load_clients_locked()
+        self._load_state_locked()
+        if _clients_path().is_file():
+            self._persist_state_locked()
 
-    def _purge_expired_locked(self, now: float | None = None) -> None:
+    def _purge_expired_locked(self, now: float | None = None) -> bool:
         now = time.time() if now is None else now
         expired_pending = [k for k, v in self._pending.items() if now - v.created_at > CONSENT_TX_TTL_SECONDS]
         for key in expired_pending:
@@ -276,6 +314,7 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
         ]
         for key in expired_refresh:
             self._forget_refresh_locked(key)
+        return bool(expired_access or expired_refresh)
 
     def _forget_access_locked(self, token: str) -> None:
         self._access_tokens.pop(token, None)
@@ -299,34 +338,81 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
     def _password_matches(self, provided: str) -> bool:
         return self._digest_eq(self._owner_password, provided or "")
 
-    def _load_clients_locked(self) -> None:
+    def _load_state_locked(self) -> None:
         path = _clients_path()
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return
-        if not isinstance(raw, list):
+        clients_raw: list[Any] = []
+        access_raw: list[Any] = []
+        refresh_raw: list[Any] = []
+        mapping_raw: dict[str, Any] = {}
+        if isinstance(raw, list):
+            clients_raw = raw
+        elif isinstance(raw, dict):
+            clients_raw = raw.get("clients") or []
+            access_raw = raw.get("access_tokens") or []
+            refresh_raw = raw.get("refresh_tokens") or []
+            mapping_raw = raw.get("access_to_refresh") or {}
+        else:
             return
-        for item in raw:
-            try:
-                client = OAuthClientInformationFull.model_validate(item)
-            except Exception:
-                continue
-            self._clients[client.client_id] = client
-        if self._clients:
-            logger.info("event=oauth_clients_loaded count=%s", len(self._clients))
+        now = time.time()
+        if isinstance(clients_raw, list):
+            for item in clients_raw:
+                try:
+                    client = OAuthClientInformationFull.model_validate(item)
+                except Exception:
+                    continue
+                self._clients[client.client_id] = client
+        if isinstance(access_raw, list):
+            for item in access_raw:
+                token = _load_access_token(item, now=now)
+                if token is None:
+                    continue
+                if token.client_id not in self._clients:
+                    continue
+                self._access_tokens[token.token] = token
+        if isinstance(refresh_raw, list):
+            for item in refresh_raw:
+                token = _load_refresh_token(item, now=now)
+                if token is None:
+                    continue
+                if token.client_id not in self._clients:
+                    continue
+                self._refresh_tokens[token.token] = token
+        if isinstance(mapping_raw, dict):
+            for access, refresh in mapping_raw.items():
+                if not isinstance(access, str) or not isinstance(refresh, str):
+                    continue
+                if access not in self._access_tokens or refresh not in self._refresh_tokens:
+                    continue
+                self._access_to_refresh[access] = refresh
+                self._refresh_to_access[refresh] = access
+        logger.info(
+            "event=oauth_state_loaded clients=%s access=%s refresh=%s",
+            len(self._clients),
+            len(self._access_tokens),
+            len(self._refresh_tokens),
+        )
 
-    def _save_clients_locked(self) -> None:
+    def _persist_state_locked(self) -> None:
         path = _clients_path()
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            payload = [client.model_dump(mode="json") for client in self._clients.values()]
+            payload = {
+                "version": _STATE_VERSION,
+                "clients": [client.model_dump(mode="json") for client in self._clients.values()],
+                "access_tokens": [_dump_access_token(token) for token in self._access_tokens.values()],
+                "refresh_tokens": [_dump_refresh_token(token) for token in self._refresh_tokens.values()],
+                "access_to_refresh": dict(self._access_to_refresh),
+            }
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(payload), encoding="utf-8")
             tmp.chmod(0o600)
             tmp.replace(path)
         except OSError:
-            logger.warning("event=oauth_clients_persist_failed path=%s", path)
+            logger.warning("event=oauth_state_persist_failed path=%s", path)
 
     def _completed_redirect_locked(self, tx: str, now: float) -> str | None:
         decoded = decode_consent_ticket(tx, key=self._ticket_key, now=now)
@@ -382,7 +468,7 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
                 validate_redirect_uri(str(uri), allow_suffixes=self.redirect_hosts)
             self._clients[client_info.client_id] = client_info
             self._register_times.append(time.time())
-            self._save_clients_locked()
+            self._persist_state_locked()
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         redirect_uri = str(params.redirect_uri)
@@ -550,7 +636,8 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
 
     async def load_refresh_token(self, client: OAuthClientInformationFull, refresh_token: str) -> RefreshToken | None:
         with self._lock:
-            self._purge_expired_locked()
+            if self._purge_expired_locked():
+                self._persist_state_locked()
             token = self._refresh_tokens.get(refresh_token)
             if token is None or token.client_id != client.client_id:
                 return None
@@ -610,6 +697,7 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
         self._refresh_tokens[refresh_value] = refresh
         self._access_to_refresh[access_value] = refresh_value
         self._refresh_to_access[refresh_value] = access_value
+        self._persist_state_locked()
         return OAuthToken(
             access_token=access_value,
             token_type="Bearer",
@@ -620,7 +708,8 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         with self._lock:
-            self._purge_expired_locked()
+            if self._purge_expired_locked():
+                self._persist_state_locked()
             access = self._access_tokens.get(token)
             if access is None:
                 return None
@@ -645,6 +734,7 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
                 if access:
                     self._access_tokens.pop(access, None)
                     self._access_to_refresh.pop(access, None)
+            self._persist_state_locked()
 
 
 def _security_headers() -> dict[str, str]:

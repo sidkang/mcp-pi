@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import html
+import json
 import re
 import secrets
 import time
@@ -424,6 +425,53 @@ def test_signed_consent_ticket_survives_memory_loss() -> None:
     assert redirect2 == redirect
 
 
+def _issue_tokens(client: TestClient) -> tuple[str, str, str, str]:
+    created = _register(client)
+    assert created.status_code == 201
+    client_id = created.json()["client_id"]
+    client_secret = created.json()["client_secret"]
+    verifier, challenge = _pkce()
+    authorize = client.get(
+        "/authorize",
+        params={
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": _REDIRECT,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": "persist",
+            "resource": f"{_ORIGIN}/mcp",
+        },
+        follow_redirects=False,
+    )
+    assert authorize.status_code == 302
+    tx = parse_qs(urlparse(authorize.headers["location"]).query)["tx"][0]
+    page = client.get(f"/consent?tx={tx}")
+    csrf = re.search(r'name="csrf" value="([^"]+)"', page.text)
+    assert csrf is not None
+    allowed = client.post(
+        "/consent",
+        data={"tx": tx, "csrf": csrf.group(1), "password": _PASSWORD, "action": "allow"},
+        follow_redirects=False,
+    )
+    assert allowed.status_code == 200
+    code = parse_qs(urlparse(_continue_url(allowed)).query)["code"][0]
+    token_resp = client.post(
+        "/token",
+        data={
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": _REDIRECT,
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "code_verifier": verifier,
+        },
+    )
+    assert token_resp.status_code == 200
+    body = token_resp.json()
+    return client_id, client_secret, body["access_token"], body["refresh_token"]
+
+
 def test_dcr_client_survives_process_reload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store = tmp_path / "clients.json"
     monkeypatch.setenv("MCP_PI_OAUTH_CLIENTS_PATH", str(store))
@@ -447,6 +495,109 @@ def test_dcr_client_survives_process_reload(tmp_path: Path, monkeypatch: pytest.
                 "code_challenge": challenge,
                 "code_challenge_method": "S256",
                 "state": "persist",
+                "resource": f"{_ORIGIN}/mcp",
+            },
+            follow_redirects=False,
+        )
+        assert authorize.status_code == 302
+        assert "/consent?tx=" in authorize.headers["location"]
+
+
+def test_tokens_survive_process_reload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = tmp_path / "clients.json"
+    monkeypatch.setenv("MCP_PI_OAUTH_CLIENTS_PATH", str(store))
+    cfg = load_settings(env=_oauth_env(tmp_path))
+    app1 = build_server(cfg).streamable_http_app()
+    with TestClient(app1) as client:
+        client_id, client_secret, access, refresh = _issue_tokens(client)
+        init = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest", "version": "0"},
+                },
+            },
+            headers=_mcp_headers(access),
+        )
+        assert init.status_code == 200
+
+    state = json.loads(store.read_text(encoding="utf-8"))
+    assert state["version"] == 2
+    assert state["access_tokens"]
+    assert state["refresh_tokens"]
+
+    app2 = build_server(cfg).streamable_http_app()
+    with TestClient(app2) as client:
+        init = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest", "version": "0"},
+                },
+            },
+            headers=_mcp_headers(access),
+        )
+        assert init.status_code == 200
+        health = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "health", "arguments": {}},
+            },
+            headers=_mcp_headers(access),
+        )
+        assert health.status_code == 200
+        body = health.json()
+        assert body["result"]["structuredContent"]["service"] == "mcp-pi"
+
+        rotated = client.post(
+            "/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": refresh,
+                "client_id": client_id,
+                "client_secret": client_secret,
+            },
+        )
+        assert rotated.status_code == 200
+        assert rotated.json()["access_token"]
+        assert rotated.json()["access_token"] != access
+
+
+def test_oauth_state_v1_list_still_loads_clients(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = tmp_path / "clients.json"
+    monkeypatch.setenv("MCP_PI_OAUTH_CLIENTS_PATH", str(store))
+    cfg = load_settings(env=_oauth_env(tmp_path))
+    app1 = build_server(cfg).streamable_http_app()
+    with TestClient(app1) as client:
+        created = _register(client)
+        assert created.status_code == 201
+        client_id = created.json()["client_id"]
+    v2 = json.loads(store.read_text(encoding="utf-8"))
+    store.write_text(json.dumps(v2["clients"]), encoding="utf-8")
+    app2 = build_server(cfg).streamable_http_app()
+    with TestClient(app2) as client:
+        _verifier, challenge = _pkce()
+        authorize = client.get(
+            "/authorize",
+            params={
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": _REDIRECT,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
                 "resource": f"{_ORIGIN}/mcp",
             },
             follow_redirects=False,
