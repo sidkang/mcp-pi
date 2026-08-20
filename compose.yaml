@@ -24,8 +24,8 @@ services:
       MCP_PI_PATH: "/mcp"
       MCP_PI_WORKSPACE_ROOT: "/workspaces"
       # Optional: allow an external tunnel's public Host/Origin (not authentication)
-      MCP_PI_PUBLIC_HOST: "${MCP_PI_PUBLIC_HOST:-}"
-      MCP_PI_PUBLIC_ORIGIN: "${MCP_PI_PUBLIC_ORIGIN:-}"
+      MCP_PI_PUBLIC_HOST: "${MCP_PI_PUBLIC_HOST:-box-mcp.187871.xyz}"
+      MCP_PI_PUBLIC_ORIGIN: "${MCP_PI_PUBLIC_ORIGIN:-https://box-mcp.187871.xyz}"
     networks:
       - services
 
