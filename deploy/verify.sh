@@ -23,9 +23,14 @@ PY
 test -f Dockerfile
 test -f compose.yaml
 test -f .env.example
-grep -q '127.0.0.1:8765:8765' compose.yaml
+grep -q 'container_name: mcp-pi' compose.yaml
 grep -q 'MCP_PI_HOST' compose.yaml
 grep -q 'MCP_PI_WORKSPACE_ROOT=/workspaces' compose.yaml || grep -q 'MCP_PI_WORKSPACE_ROOT: "/workspaces"' compose.yaml
+grep -q 'external: true' compose.yaml
+if grep -qE '^[[:space:]]*ports:' compose.yaml; then
+  echo "compose.yaml must not publish host ports; use Docker DNS mcp-pi:8765" >&2
+  exit 1
+fi
 echo "docker_files=PASS"
 
 if python -c 'import pytest, mcp' >/dev/null 2>&1; then

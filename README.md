@@ -11,11 +11,10 @@ Derived from [haru-vps-mcp](https://github.com/kohaku4yz/haru-vps-mcp). This pro
 ```text
 MCP client (e.g. ChatGPT developer mode)
         |
-  external HTTPS tunnel / ingress
-  (someone else; not shipped here)
+  Cloudflare Tunnel (or other ingress)
         |
         v
- host loopback 127.0.0.1:8765
+ Docker network  http://mcp-pi:8765/mcp
         |
         v
  mcp-pi container
@@ -42,12 +41,20 @@ Prefer `edit` for small changes, `write` for new files, `bash` for `ls` / `rg` /
 ## Quick start (Docker)
 
 ```bash
-docker compose up --build
+docker compose up --build -d
 ```
 
-Compose publishes **`127.0.0.1:8765:8765`** only and mounts `${MCP_PI_HOST_WORKSPACE:-.}:/workspaces`.
+No host port mapping. The service joins the external Docker network `services` as **`mcp-pi`**. Point Cloudflare Tunnel (already on that network) at **`http://mcp-pi:8765/mcp`**.
 
-Point ChatGPT (or another MCP client) at the **external** HTTPS URL that forwards to `http://127.0.0.1:8765/mcp`. OAuth/tunnel setup is out of scope for mcp-pi.
+On this box, the same service is also in `/workspace/services/compose.yml` (host bind paths). Do not start both stacks together.
+
+`${MCP_PI_HOST_WORKSPACE:-.}` is bind-mounted at `/workspaces` (guest workspace). That mount is **not** the installed server package.
+
+The image copies `mcp_pi/` at **build** time (`Dockerfile` → `pip install .`). Editing this repo after `up` does not change the running server until you rebuild:
+
+```bash
+docker compose build mcp-pi && docker compose up -d mcp-pi
+```
 
 Optional Host/Origin allowlist (DNS-rebinding protection only, **not auth**):
 
@@ -72,7 +79,7 @@ pytest
 mcp-pi
 ```
 
-Defaults: bind `127.0.0.1:8765`, path `/mcp`, workspace `/workspaces`. For Docker publish, set `MCP_PI_HOST=0.0.0.0` (compose does this). Other non-loopback unicast binds are rejected.
+Defaults: bind `127.0.0.1:8765`, path `/mcp`, workspace `/workspaces`. In Docker, compose sets `MCP_PI_HOST=0.0.0.0` so siblings on the `services` network can reach `mcp-pi:8765`. Other non-loopback unicast binds are rejected.
 
 ## Ops
 
