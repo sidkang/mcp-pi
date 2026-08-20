@@ -3,9 +3,9 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "haru-mcp"
+name = "mcp-pi"
 version = "0.1.0"
-description = "Self-hosted MCP gateway for an isolated VPS workspace"
+description = "Pi-style MCP coding server for a local container workspace"
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "kohaku4yz" }]
@@ -28,19 +28,17 @@ test = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/kohaku4yz/haru-vps-mcp"
-Repository = "https://github.com/kohaku4yz/haru-vps-mcp"
-Documentation = "https://github.com/kohaku4yz/haru-vps-mcp#readme"
+Upstream = "https://github.com/kohaku4yz/haru-vps-mcp"
 
 [project.scripts]
-haru-mcp = "haru_mcp.server:main"
+mcp-pi = "mcp_pi.server:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["haru_mcp*"]
+include = ["mcp_pi*"]
 
 [tool.setuptools.package-data]
-haru_mcp = ["HARU-INSTRUCTIONS.md"]
+mcp_pi = ["INSTRUCTIONS.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

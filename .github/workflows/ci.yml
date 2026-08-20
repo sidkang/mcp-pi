@@ -27,7 +27,7 @@ jobs:
       - name: Install test dependencies
         run: python -m pip install -e '.[test]'
 
-      - name: Verify package and public deployment examples
+      - name: Verify package
         run: |
           test -x deploy/verify.sh
           bash deploy/verify.sh
@@ -48,7 +48,6 @@ jobs:
               "claude" + "-p",
               "sub" + "con",
               "relationship" + "-memory",
-              "/srv/" + "haru-mcp-workspace",
               "rack" + "nerd",
               "tg" + "-bridge",
           ]

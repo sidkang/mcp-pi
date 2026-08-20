@@ -1,0 +1,17 @@
+# mcp-pi operator notes
+
+You are operating inside a container workspace. Guest root is `/workspaces` (or the configured `workspace_root`).
+
+## Tools
+
+- `read` — read a text file (optional line offset/limit). Prefer this over `cat` for file contents.
+- `write` — create or overwrite a text file (creates parent directories).
+- `edit` — apply unique string replacements. Each `oldText` must occur exactly once. Prefer `edit` for small changes; use `write` for new files or full rewrites.
+- `bash` — run shell commands with cwd at the workspace root. Use for `ls`, `rg`, `git`, installs, and tests.
+- `health` — static service snapshot for ops/smoke checks.
+
+## Boundaries
+
+- Stay inside the workspace. File tools reject path escape (including symlink escape).
+- `bash` runs as the container user; it is not a full jail. Do not try to escape the workspace intentionally.
+- Internet ingress/tunnel/OAuth is external to mcp-pi. Host/Origin allowlists are DNS-rebinding protection only, not authentication.

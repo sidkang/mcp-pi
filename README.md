@@ -1,48 +1,67 @@
-# Haru VPS MCP
+# mcp-pi
 
-**A mini tunnel to a mini computer for ChatGPT.**
+Pi-style MCP coding server that runs **inside a local container**, with guest workspace `/workspaces`.
 
-**Setup guide:** [Notion-style web note (中文 / English)](https://kohaku4yz.github.io/haru-vps-mcp/)
+Derived from [haru-vps-mcp](https://github.com/kohaku4yz/haru-vps-mcp). This project replaces the Haru loopback mcp-proxy + filesystem/shell composition with **one FastMCP process** that implements `read` / `write` / `edit` / `bash` directly in Python.
 
-Haru VPS MCP is a small self-hosted MCP gateway for an isolated VPS workspace. It gives an MCP client a narrow filesystem/shell facade without making the host itself the workspace.
+简短说明：mcp-pi 是容器内的 Pi 风格 MCP 编码服务，工作区固定为 `/workspaces`；公网隧道/ingress 由宿主机其它进程负责，本仓库不包含。
+
+## What it is
 
 ```text
-ChatGPT / MCP client
+MCP client (e.g. ChatGPT developer mode)
         |
- authenticated/private tunnel
+  external HTTPS tunnel / ingress
+  (someone else; not shipped here)
         |
         v
- Haru MCP gateway
-   127.0.0.1:8765
+ host loopback 127.0.0.1:8765
         |
-   +----+----+
-   |         |
-   v         v
-filesystem  shell
- backend    backend
- loopback   loopback
-   |         |
-   +----v----+
- isolated workspace
+        v
+ mcp-pi container
+   tools: health, read, write, edit, bash
+   workspace: /workspaces
 ```
 
-## Security boundary
+- **Sandbox = the container.** File tools refuse path escape from `workspace_root`.
+- **`bash` is not a full jail** — it runs as the container user with cwd at `/workspaces`.
+- **No** OpenAI Secure Tunnel, cloudflared, Caddy public ingress, or VPS systemd product path.
 
-Haru MCP exposes powerful workspace filesystem and shell tools, so treat the endpoint as privileged.
+## Tools
 
-- The gateway refuses non-loopback bind addresses.
-- Workspace backend URLs must be explicit loopback HTTP endpoints and cannot contain credentials.
-- The backend itself gets no second public hostname; it stays behind the gateway on loopback.
-- Optional public Host/Origin allowlists are request/transport hardening only. **They are not authentication.**
-- `deploy/Caddyfile.example` fails closed with HTTP 403. Replace it only for a separately reviewed authenticated ingress design.
-- For a private/on-prem/local MCP server used from ChatGPT, see [`docs/SECURE-TUNNEL.md`](docs/SECURE-TUNNEL.md) and the current OpenAI Secure MCP Tunnel documentation instead of binding Haru to `0.0.0.0`.
-- Keep the delegated workspace disposable and separate from host configuration, credentials, home directories, and production data.
+| Tool | Role |
+| --- | --- |
+| `health` | Static service snapshot |
+| `read` | Read a text file (optional line offset/limit) |
+| `write` | Create/overwrite a text file |
+| `edit` | Unique string replace (`oldText` must match exactly once) |
+| `bash` | Shell command (`timeout_ms` default 120s) |
 
-This public repository is a clean reference distribution, not a mirror of a private production host. It intentionally excludes private domains, machine identity, credentials, incident evidence, production deployment state, and owner-specific workspace contents.
+Prefer `edit` for small changes, `write` for new files, `bash` for `ls` / `rg` / `git` / tests.
 
-## Quick start: gateway
+## Quick start (Docker)
 
-Python 3.10+ is required.
+```bash
+docker compose up --build
+```
+
+Compose publishes **`127.0.0.1:8765:8765`** only and mounts `${MCP_PI_HOST_WORKSPACE:-.}:/workspaces`.
+
+Point ChatGPT (or another MCP client) at the **external** HTTPS URL that forwards to `http://127.0.0.1:8765/mcp`. OAuth/tunnel setup is out of scope for mcp-pi.
+
+Optional Host/Origin allowlist (DNS-rebinding protection only, **not auth**):
+
+```bash
+# in compose environment or process env
+MCP_PI_PUBLIC_HOST=mcp.example.com
+MCP_PI_PUBLIC_ORIGIN=https://mcp.example.com
+```
+
+See `.env.example`.
+
+## Local (non-Docker) run
+
+Python 3.10+.
 
 ```bash
 python -m venv .venv
@@ -50,50 +69,15 @@ python -m venv .venv
 pip install -e '.[test]'
 pytest
 ./deploy/verify.sh
+mcp-pi
 ```
 
-`deploy/haru-mcp.env.example` is a non-secret environment template. The gateway reads its process environment directly; it does **not** auto-load a `.env` file.
+Defaults: bind `127.0.0.1:8765`, path `/mcp`, workspace `/workspaces`. For Docker publish, set `MCP_PI_HOST=0.0.0.0` (compose does this). Other non-loopback unicast binds are rejected.
 
-For a local foreground run, copy/edit the template and explicitly export it into the shell before starting Haru:
+## Ops
 
-```bash
-cp deploy/haru-mcp.env.example .env
-# edit .env as needed
-set -a
-. ./.env
-set +a
-haru-mcp
-```
-
-For systemd, install the reviewed values into the `EnvironmentFile=` used by your service unit instead.
-
-By default, the gateway listens at `127.0.0.1:8765/mcp` and delegates to:
-
-```text
-http://127.0.0.1:8766/servers/filesystem/mcp
-http://127.0.0.1:8766/servers/shell/mcp
-```
-
-Those two endpoints are a **separate workspace-backend composition**. To build them from the selected upstream components, follow [`docs/WORKSPACE-BACKENDS.md`](docs/WORKSPACE-BACKENDS.md).
-
-The public tool surface is deliberately small: gateway health, workspace directory listing/read/write/edit/move/stat, and isolated shell execution delegated to the loopback backends.
-
-## Operator documentation
-
-- [`docs/WORKSPACE-BACKENDS.md`](docs/WORKSPACE-BACKENDS.md) — build and operate the loopback filesystem/shell composition.
-- [`docs/SECURE-TUNNEL.md`](docs/SECURE-TUNNEL.md) — server-side Secure MCP Tunnel boundary, service supervision, fail-closed recovery, and real-client acceptance.
-- [`docs/OPERATIONS.md`](docs/OPERATIONS.md) — gateway service operations, layered health, upgrades/rollback, repository exact-head discipline, process hygiene, and secrets.
-- [`deploy/haru-mcp.service.example`](deploy/haru-mcp.service.example) — minimal hardened systemd starting point.
-- [`deploy/Caddyfile.example`](deploy/Caddyfile.example) — intentionally fail-closed public reverse-proxy example.
-
-## Upstream projects
-
-The gateway imports the MCP Python SDK, AnyIO, and typing-extensions. The optional reference workspace composes `mcp-proxy`, the Model Context Protocol filesystem server, and `shell-exec-mcp` without vendoring their source.
-
-Exact selected workspace versions/commits, the `mcp==1.27.1` proxy-stack compatibility pin, and upstream license notes are recorded in [`THIRD-PARTY.md`](THIRD-PARTY.md).
+See [`docs/OPERATIONS.md`](docs/OPERATIONS.md).
 
 ## License
 
-Haru VPS MCP code owned by this repository is available under the [MIT License](LICENSE).
-
-Third-party components keep their own licenses; see [`THIRD-PARTY.md`](THIRD-PARTY.md).
+MIT. See [LICENSE](LICENSE). Package dependencies: [`THIRD-PARTY.md`](THIRD-PARTY.md).

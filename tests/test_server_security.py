@@ -1,5 +1,5 @@
-from haru_mcp.server import _transport_security
-from haru_mcp.settings import load_settings
+from mcp_pi.server import _transport_security, build_server, registered_tool_names
+from mcp_pi.settings import load_settings
 
 
 def test_transport_allowlist_is_loopback_only_by_default():
@@ -10,11 +10,20 @@ def test_transport_allowlist_is_loopback_only_by_default():
 
 
 def test_configured_public_origin_only_extends_transport_allowlist():
-    cfg = load_settings(env={
-        "HARU_MCP_PUBLIC_HOST": "mcp.example.com",
-        "HARU_MCP_PUBLIC_ORIGIN": "https://mcp.example.com",
-    })
+    cfg = load_settings(
+        env={
+            "MCP_PI_PUBLIC_HOST": "mcp.example.com",
+            "MCP_PI_PUBLIC_ORIGIN": "https://mcp.example.com",
+            "MCP_PI_HOST": "0.0.0.0",
+        }
+    )
     security = _transport_security(cfg)
     assert "mcp.example.com" in security.allowed_hosts
     assert security.allowed_origins == ["https://mcp.example.com"]
-    assert cfg.host == "127.0.0.1"
+    assert cfg.host == "0.0.0.0"
+
+
+def test_build_server_registers_pi_tools():
+    cfg = load_settings(env={"MCP_PI_WORKSPACE_ROOT": "/tmp"})
+    server = build_server(cfg)
+    assert registered_tool_names(server) == ["bash", "edit", "health", "read", "write"]

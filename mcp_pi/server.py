@@ -1,0 +1,132 @@
+"""FastMCP Streamable HTTP server with Pi-style coding tools."""
+from __future__ import annotations
+
+import logging
+import sys
+from importlib.resources import files
+from typing import Any
+
+from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError as FastMCPToolError
+from mcp.server.transport_security import TransportSecuritySettings
+
+from .settings import SERVICE_NAME, Settings, load_settings
+from .tools import ToolError, bash, edit_file, health, read_file, write_file
+from .paths import PathEscapeError
+
+logger = logging.getLogger(__name__)
+INSTRUCTIONS_RESOURCE = "INSTRUCTIONS.md"
+
+
+def _load_instructions() -> str:
+    text = files("mcp_pi").joinpath(INSTRUCTIONS_RESOURCE).read_text(encoding="utf-8").strip()
+    if not text:
+        raise RuntimeError("mcp-pi instructions resource is empty")
+    return text
+
+
+def _transport_security(cfg: Settings) -> TransportSecuritySettings:
+    allowed_hosts = [f"127.0.0.1:{cfg.port}", f"localhost:{cfg.port}", f"[::1]:{cfg.port}"]
+    allowed_origins: list[str] = []
+    if cfg.public_host and cfg.public_origin:
+        allowed_hosts.extend([cfg.public_host, f"{cfg.public_host}:443"])
+        allowed_origins.append(cfg.public_origin)
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=allowed_hosts,
+        allowed_origins=allowed_origins,
+    )
+
+
+def _error_text(exc: Exception) -> str:
+    return str(exc)
+
+
+def build_server(settings: Settings | None = None) -> FastMCP:
+    cfg = settings if settings is not None else load_settings()
+    server = FastMCP(
+        name=SERVICE_NAME,
+        instructions=_load_instructions(),
+        host=cfg.host,
+        port=cfg.port,
+        streamable_http_path=cfg.path,
+        stateless_http=True,
+        json_response=True,
+        log_level="WARNING",
+        transport_security=_transport_security(cfg),
+    )
+
+    @server.tool(name="health", description="Return a static service health snapshot. Takes no arguments.")
+    def health_tool() -> dict[str, Any]:
+        return dict(health(cfg))
+
+    @server.tool(name="read", description="Read a text file under the workspace root.")
+    def read_tool(path: str, offset: int | None = None, limit: int | None = None) -> str:
+        try:
+            return read_file(cfg, path, offset=offset, limit=limit)
+        except (ToolError, PathEscapeError, OSError) as exc:
+            raise FastMCPToolError(_error_text(exc)) from exc
+
+    @server.tool(name="write", description="Create or overwrite a text file under the workspace root.")
+    def write_tool(path: str, content: str) -> str:
+        try:
+            return write_file(cfg, path, content)
+        except (ToolError, PathEscapeError, OSError) as exc:
+            raise FastMCPToolError(_error_text(exc)) from exc
+
+    @server.tool(name="edit", description="Apply unique string replacements to a text file under the workspace.")
+    def edit_tool(path: str, edits: list[dict[str, str]]) -> str:
+        try:
+            return edit_file(cfg, path, edits)
+        except (ToolError, PathEscapeError, OSError) as exc:
+            raise FastMCPToolError(_error_text(exc)) from exc
+
+    @server.tool(name="bash", description="Run a shell command with cwd at the workspace root.")
+    def bash_tool(command: str, timeout_ms: int = 120_000) -> dict[str, Any]:
+        try:
+            return dict(bash(cfg, command, timeout_ms=timeout_ms))
+        except (ToolError, PathEscapeError, OSError) as exc:
+            raise FastMCPToolError(_error_text(exc)) from exc
+
+    return server
+
+
+def registered_tool_names(server: FastMCP) -> list[str]:
+    """Return registered tool names for tests."""
+    tools = getattr(server, "_tool_manager", None)
+    if tools is None:
+        raise RuntimeError("FastMCP tool manager unavailable")
+    listing = getattr(tools, "list_tools", None)
+    if callable(listing):
+        names = []
+        for item in listing():
+            name = getattr(item, "name", None)
+            if name is None and isinstance(item, dict):
+                name = item.get("name")
+            if name is not None:
+                names.append(str(name))
+        return sorted(names)
+    # Fallback: internal dict used by some FastMCP versions.
+    by_name = getattr(tools, "_tools", None)
+    if isinstance(by_name, dict):
+        return sorted(str(k) for k in by_name)
+    raise RuntimeError("unable to inspect FastMCP tools")
+
+
+def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    cfg = load_settings()
+    logger.info(
+        "event=startup service=%s host=%s port=%s path=%s workspace_root=%s",
+        SERVICE_NAME,
+        cfg.host,
+        cfg.port,
+        cfg.path,
+        cfg.workspace_root,
+    )
+    build_server(cfg).run(transport="streamable-http")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
