@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
 import re
 import secrets
 import time
@@ -60,6 +61,14 @@ def _register(client: TestClient, redirect_uri: str = _REDIRECT) -> dict:
         },
     )
     return response
+
+
+def _continue_url(response) -> str:
+    href = re.search(r'<a class="btn" href="([^"]+)"', response.text)
+    if href is None:
+        href = re.search(r'<a href="([^"]+)"', response.text)
+    assert href is not None, response.text[:800]
+    return html.unescape(href.group(1))
 
 
 def test_settings_oauth_rules(tmp_path: Path):
@@ -185,8 +194,8 @@ def test_dcr_allowlist_authorize_consent_pkce_and_mcp(tmp_path: Path):
             data={"tx": tx, "csrf": csrf_value, "password": _PASSWORD, "action": "allow"},
             follow_redirects=False,
         )
-        assert good.status_code == 303
-        cb = urlparse(good.headers["location"])
+        assert good.status_code == 200
+        cb = urlparse(_continue_url(good))
         assert cb.scheme == "https"
         assert cb.netloc == "chatgpt.com"
         q = parse_qs(cb.query)
@@ -332,8 +341,8 @@ def test_unknown_consent_failures_do_not_lock_owner(tmp_path: Path) -> None:
             data={"tx": tx, "csrf": csrf.group(1), "password": _PASSWORD, "action": "allow"},
             follow_redirects=False,
         )
-        assert good.status_code == 303
-        assert "code=" in good.headers["location"]
+        assert good.status_code == 200
+        assert "code=" in _continue_url(good)
 
 
 def test_consent_post_accepts_tx_in_query_string(tmp_path: Path) -> None:
@@ -365,8 +374,8 @@ def test_consent_post_accepts_tx_in_query_string(tmp_path: Path) -> None:
             data={"csrf": csrf.group(1), "password": _PASSWORD, "action": "allow"},
             follow_redirects=False,
         )
-        assert good.status_code == 303
-        assert "code=" in good.headers["location"]
+        assert good.status_code == 200
+        assert "code=" in _continue_url(good)
 
 
 def test_signed_consent_ticket_survives_memory_loss() -> None:

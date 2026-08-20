@@ -705,19 +705,35 @@ def render_consent_page(
 """
 
 
-def _consent_redirect(url: str) -> HTMLResponse:
-    """303 + HTML fallback: ChatGPT's in-app browser often drops POST+302."""
+def _consent_success_page(url: str) -> HTMLResponse:
+    """Same-origin 200 after POST.
+
+    ChatGPT's in-app browser applies CSP ``form-action 'self'`` to the
+    *redirect* of a form POST. A 303 to chatgpt.com is dropped and Allow
+    looks like a no-op. Finish on this origin, then navigate with a link.
+    """
     safe = html.escape(url, quote=True)
+    js = json.dumps(url)
+    headers = _security_headers()
+    headers["Content-Security-Policy"] = (
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+    )
     return HTMLResponse(
         (
             "<!DOCTYPE html><html><head><meta charset=\"utf-8\"/>"
             f"<meta http-equiv=\"refresh\" content=\"0;url={safe}\"/>"
-            "<title>Returning to ChatGPT</title></head><body>"
-            f"<p>Approved. <a href=\"{safe}\">Continue to ChatGPT</a></p>"
+            f"<script>location.replace({js});</script>"
+            "<title>Approved</title>"
+            "<style>body{font-family:ui-sans-serif,system-ui,sans-serif;margin:2rem;max-width:36rem}"
+            "a.btn{display:inline-block;margin-top:1rem;padding:0.75rem 1.25rem;"
+            "background:#111;color:#fff;text-decoration:none;border-radius:6px}</style>"
+            "</head><body><h1>Approved</h1>"
+            "<p>Return to ChatGPT to finish connecting mcp-pi.</p>"
+            f"<p><a class=\"btn\" href=\"{safe}\">Continue to ChatGPT</a></p>"
             "</body></html>"
         ),
-        status_code=303,
-        headers={**_security_headers(), "Location": url},
+        status_code=200,
+        headers=headers,
     )
 
 
@@ -759,7 +775,7 @@ def register_oauth_http_routes(server: Any, provider: OwnerPasswordOAuthProvider
             if pending is None:
                 replay = provider.completed_redirect(tx)
                 if replay is not None:
-                    return _consent_redirect(replay)
+                    return _consent_success_page(replay)
                 return HTMLResponse(
                     "<!DOCTYPE html><html><body><p>Invalid or expired consent request.</p>"
                     "<p>Return to ChatGPT and reconnect the connector so a new consent page can open.</p>"
@@ -813,7 +829,7 @@ def register_oauth_http_routes(server: Any, provider: OwnerPasswordOAuthProvider
                 headers=_security_headers(),
             )
         assert redirect is not None
-        return _consent_redirect(redirect)
+        return _consent_success_page(redirect)
 
     async def _metadata_get(_request: Request, payload: dict[str, Any]) -> Response:
         return JSONResponse(payload, headers=_cors_headers())
