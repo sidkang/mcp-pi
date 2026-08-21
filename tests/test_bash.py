@@ -161,17 +161,19 @@ def test_mcp_bash_schema_uses_timeout_seconds(tmp_path: Path) -> None:
         params = params.model_json_schema()
     blob = json.dumps(params, default=str) if params is not None else ""
     combined = f"{description}\n{blob}"
-    assert "timeout_ms" not in combined
     assert "Timeout in seconds" in combined
     assert "2000 lines" in description
     assert "50KB" in description
     properties = params.get("properties", {}) if isinstance(params, dict) else {}
     assert "command" in properties
     assert "timeout" in properties
-    assert "timeout_ms" not in properties
+    assert "timeout_ms" in properties
+    timeout_ms_blob = json.dumps(properties["timeout_ms"], default=str).lower()
+    assert "deprecated" in timeout_ms_blob or "millisecond" in timeout_ms_blob
     required = params.get("required") or []
     assert "command" in required
     assert "timeout" not in required
+    assert "timeout_ms" not in required
 
 
 def test_mcp_bash_success_and_nonzero_is_error(tmp_path: Path) -> None:
@@ -234,3 +236,73 @@ async def test_bash_sleep_does_not_block_event_loop(tmp_path: Path) -> None:
     assert ping == "ping\n"
     slept = await sleeper
     assert slept == "(no output)"
+
+
+def test_bash_timeout_ms_alias_times_out(tmp_path: Path) -> None:
+    started = time.perf_counter()
+    with pytest.raises(ToolError, match=r"Command timed out after 0\.1 seconds"):
+        bash(_cfg(tmp_path), "sleep 0.5; echo connector-timeout-probe", timeout_ms=100)
+    assert time.perf_counter() - started < 2.0
+
+
+def test_bash_timeout_seconds_wins_over_timeout_ms(tmp_path: Path) -> None:
+    with pytest.raises(ToolError, match=r"Command timed out after 0\.2 seconds"):
+        bash(_cfg(tmp_path), "sleep 5", timeout=0.2, timeout_ms=5000)
+
+
+def test_mcp_bash_timeout_ms_is_not_ignored(tmp_path: Path) -> None:
+    app = build_server(_cfg(tmp_path)).streamable_http_app()
+    headers = _mcp_headers()
+    with TestClient(app) as client:
+        init = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest", "version": "0"},
+                },
+            },
+            headers=headers,
+        )
+        assert init.status_code == 200
+        called = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "bash",
+                    "arguments": {
+                        "command": "sleep 0.5; echo connector-timeout-probe",
+                        "timeout_ms": 100,
+                    },
+                },
+            },
+            headers=headers,
+        )
+        assert called.status_code == 200
+        body = called.json()
+        assert body["result"].get("isError") is True
+        text = body["result"]["content"][0]["text"]
+        assert "connector-timeout-probe" not in text
+        assert "Command timed out after 0.1 seconds" in text
+
+
+@pytest.mark.asyncio
+async def test_bash_cancel_kills_process_group(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path)
+    marker = tmp_path / "alive"
+    task = asyncio.create_task(
+        bash_async(cfg, f"sleep 0.6; printf alive > {marker.name}")
+    )
+    await asyncio.sleep(0.08)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.7)
+    assert not marker.exists()

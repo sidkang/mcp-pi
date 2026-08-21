@@ -17,6 +17,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from mcp_pi.paths import PathEscapeError
+from mcp_pi.secure_open import mutation_lock_key
 from mcp_pi.server import build_server
 from mcp_pi.settings import Settings
 from mcp_pi.tools import ToolError, read_file, write_file
@@ -277,3 +278,38 @@ def test_write_dotdot_does_not_create_unused_parent(tmp_path: Path) -> None:
     write_file(_cfg(tmp_path), "ghost/../target.txt", "ok\n")
     assert (tmp_path / "target.txt").read_text(encoding="utf-8") == "ok\n"
     assert not (tmp_path / "ghost").exists()
+
+
+def test_mutation_lock_key_follows_in_workspace_symlink(tmp_path: Path) -> None:
+    root = str(tmp_path)
+    (tmp_path / "real.txt").write_text("x\n", encoding="utf-8")
+    (tmp_path / "link.txt").symlink_to("real.txt")
+    (tmp_path / "d").mkdir()
+    assert mutation_lock_key(root, "link.txt") == mutation_lock_key(root, "real.txt")
+    assert mutation_lock_key(root, "./real.txt") == mutation_lock_key(root, "real.txt")
+    assert mutation_lock_key(root, "d/../real.txt") == mutation_lock_key(root, "real.txt")
+    assert mutation_lock_key(root, "link.txt") == "real.txt"
+
+
+def test_write_symlink_and_target_share_lock(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path)
+    write_file(cfg, "real.txt", "old\n")
+    (tmp_path / "link.txt").symlink_to("real.txt")
+    payloads = ["A" * 50_000, "B" * 50_000]
+    errors: list[BaseException] = []
+
+    def _write(path: str, data: str) -> None:
+        try:
+            write_file(cfg, path, data)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    first = threading.Thread(target=_write, args=("real.txt", payloads[0]))
+    second = threading.Thread(target=_write, args=("link.txt", payloads[1]))
+    first.start()
+    second.start()
+    first.join()
+    second.join()
+    assert errors == []
+    final = (tmp_path / "real.txt").read_text(encoding="utf-8")
+    assert final in payloads

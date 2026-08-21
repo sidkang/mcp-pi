@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import os
 import signal
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -211,3 +213,66 @@ def test_mcp_edit_call_replaces_text(tmp_path: Path) -> None:
         text = body["result"]["content"][0]["text"]
         assert "Successfully replaced 1 block(s) in note.txt." in text
     assert (tmp_path / "note.txt").read_text(encoding="utf-8") == "hello there\n"
+
+
+def test_edit_fuzzy_matches_trailing_space_smart_quote_nbsp_and_dash(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path)
+    write_file(cfg, "trail.txt", "keep   \nalpha   \nbeta\n")
+    result = edit_file(cfg, "trail.txt", [{"oldText": "alpha\nbeta", "newText": "ALPHA\nBETA"}])
+    assert result == "Successfully replaced 1 block(s) in trail.txt."
+    assert (tmp_path / "trail.txt").read_text(encoding="utf-8") == "keep   \nALPHA\nBETA\n"
+
+    write_file(cfg, "quote.txt", "say \u201chello\u201d\n")
+    edit_file(cfg, "quote.txt", [{"oldText": 'say "hello"', "newText": "say hi"}])
+    assert (tmp_path / "quote.txt").read_text(encoding="utf-8") == "say hi\n"
+
+    write_file(cfg, "nbsp.txt", "a\u00a0b\n")
+    edit_file(cfg, "nbsp.txt", [{"oldText": "a b", "newText": "ab"}])
+    assert (tmp_path / "nbsp.txt").read_text(encoding="utf-8") == "ab\n"
+
+    write_file(cfg, "dash.txt", "a\u2014b\n")
+    edit_file(cfg, "dash.txt", [{"oldText": "a-b", "newText": "X"}])
+    assert (tmp_path / "dash.txt").read_text(encoding="utf-8") == "X\n"
+
+
+def test_edit_fuzzy_uniqueness_counts_normalized_dashes(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path)
+    write_file(cfg, "d.txt", "a-b\na\u2014b\n")
+    with pytest.raises(ToolError, match="unique|occurrences"):
+        edit_file(cfg, "d.txt", [{"oldText": "a-b", "newText": "X"}])
+    assert (tmp_path / "d.txt").read_text(encoding="utf-8") == "a-b\na\u2014b\n"
+
+
+def test_edit_symlink_and_target_share_lock(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path)
+    write_file(cfg, "real.txt", "A B")
+    (tmp_path / "link.txt").symlink_to("real.txt")
+    from mcp_pi import tools as tools_mod
+
+    real_open = tools_mod.open_workspace_file
+
+    def delayed_open(*args, **kwargs):
+        fd = real_open(*args, **kwargs)
+        time.sleep(0.05)
+        return fd
+
+    tools_mod.open_workspace_file = delayed_open  # type: ignore[method-assign]
+    errors: list[BaseException] = []
+
+    def run(path: str, old: str, new: str) -> None:
+        try:
+            edit_file(cfg, path, [{"oldText": old, "newText": new}])
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    first = threading.Thread(target=run, args=("real.txt", "A", "AA"))
+    second = threading.Thread(target=run, args=("link.txt", "B", "BB"))
+    try:
+        first.start()
+        second.start()
+        first.join()
+        second.join()
+    finally:
+        tools_mod.open_workspace_file = real_open  # type: ignore[method-assign]
+    assert errors == []
+    assert (tmp_path / "real.txt").read_text(encoding="utf-8") == "AA BB"

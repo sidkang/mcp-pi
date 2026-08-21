@@ -18,10 +18,12 @@ from typing import Any, Final, Iterator
 from typing_extensions import TypedDict
 
 from . import __version__
+from .edit_diff import EditApplyError, apply_edits_to_normalized_content
 from .paths import PathEscapeError, workspace_root_path
 from .sandbox import bash_preexec
 from .secure_open import (
     NotRegularFileError,
+    mutation_lock_key,
     open_workspace_file,
     relative_under_root,
     write_workspace_bytes,
@@ -149,57 +151,10 @@ def _restore_line_endings(text: str, ending: str) -> str:
 
 def _apply_independent_edits(content: str, pairs: list[tuple[str, str]], *, path: str) -> str:
     """Apply Pi-style independent patches against LF-normalized ``content``."""
-    total = len(pairs)
-    normalized: list[tuple[str, str]] = [
-        (_normalize_to_lf(old), _normalize_to_lf(new)) for old, new in pairs
-    ]
-    matches: list[tuple[int, int, int, str]] = []
-    for index, (old, new) in enumerate(normalized):
-        if old == "":
-            if total == 1:
-                raise ToolError(f"oldText must not be empty in {path}.")
-            raise ToolError(f"edits[{index}].oldText must not be empty in {path}.")
-        count = content.count(old)
-        if count == 0:
-            if total == 1:
-                raise ToolError(
-                    f"Could not find the exact text in {path}. "
-                    "The old text must match exactly including all whitespace and newlines."
-                )
-            raise ToolError(
-                f"Could not find edits[{index}] in {path}. "
-                "The oldText must match exactly including all whitespace and newlines."
-            )
-        if count > 1:
-            if total == 1:
-                raise ToolError(
-                    f"Found {count} occurrences of the text in {path}. "
-                    "The text must be unique. Please provide more context to make it unique."
-                )
-            raise ToolError(
-                f"Found {count} occurrences of edits[{index}] in {path}. "
-                "Each oldText must be unique. Please provide more context to make it unique."
-            )
-        start = content.index(old)
-        matches.append((start, start + len(old), index, new))
-    matches.sort(key=lambda item: item[0])
-    for previous, current in zip(matches, matches[1:]):
-        if previous[1] > current[0]:
-            raise ToolError(
-                f"edits[{previous[2]}] and edits[{current[2]}] overlap in {path}. "
-                "Merge them into one edit or target disjoint regions."
-            )
-    result = content
-    for start, end, _index, new in sorted(matches, key=lambda item: item[0], reverse=True):
-        result = result[:start] + new + result[end:]
-    if result == content:
-        if total == 1:
-            raise ToolError(
-                f"No changes made to {path}. The replacement produced identical content. "
-                "This might indicate an issue with special characters or the text not existing as expected."
-            )
-        raise ToolError(f"No changes made to {path}. The replacements produced identical content.")
-    return result
+    try:
+        return apply_edits_to_normalized_content(content, pairs, path)
+    except EditApplyError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 def _split_lines_for_counting(content: str) -> list[str]:
@@ -398,7 +353,7 @@ def write_file(settings: Settings, path: str, content: str) -> str:
         raise ToolError("refusing to write NUL bytes")
     if len(content) > _MAX_WRITE_CHARS:
         raise ToolError(f"content exceeds {_MAX_WRITE_CHARS} character write limit")
-    rel = relative_under_root(settings.workspace_root, path)
+    rel = mutation_lock_key(settings.workspace_root, path)
     if rel in {".", ""}:
         raise ToolError("cannot write the workspace root itself")
     data = content.encode("utf-8")
@@ -437,7 +392,7 @@ def edit_file(settings: Settings, path: str, edits: list[dict[str, Any]]) -> str
     pairs = _normalize_edits(edits)
     if not pairs:
         raise ToolError("Edit tool input is invalid. edits must contain at least one replacement.")
-    rel = relative_under_root(settings.workspace_root, path)
+    rel = mutation_lock_key(settings.workspace_root, path)
     if rel in {".", ""}:
         raise ToolError("cannot edit the workspace root itself")
     with _lock_for(rel):
@@ -626,6 +581,18 @@ def _validate_timeout_seconds(timeout: float | None) -> float | None:
     return timeout
 
 
+def resolve_bash_timeout(
+    timeout: float | None = None,
+    timeout_ms: int | None = None,
+) -> float | None:
+    """Pi-native ``timeout`` (seconds) wins; deprecated ``timeout_ms`` is the fallback."""
+    if timeout is not None:
+        return timeout
+    if timeout_ms is None:
+        return None
+    return timeout_ms / 1000.0
+
+
 class _BashCapture:
     def __init__(self, root: Path) -> None:
         self._root = root
@@ -716,15 +683,32 @@ async def _pump_bash(stream: asyncio.StreamReader | None, capture: _BashCapture)
         capture.feed(decoder.decode(chunk))
 
 
+def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
+    if proc.pid is None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+async def _reap_process(proc: asyncio.subprocess.Process) -> None:
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=1.0)
+    except (asyncio.TimeoutError, ProcessLookupError):
+        pass
+
+
 async def bash_async(
     settings: Settings,
     command: str,
     *,
     timeout: float | None = None,
+    timeout_ms: int | None = None,
 ) -> str:
     if not isinstance(command, str):
         raise ToolError("command must be a string")
-    wait_seconds = _validate_timeout_seconds(timeout)
+    wait_seconds = _validate_timeout_seconds(resolve_bash_timeout(timeout, timeout_ms))
     root = workspace_root_path(settings.workspace_root)
     root.mkdir(parents=True, exist_ok=True)
     capture = _BashCapture(root)
@@ -748,40 +732,48 @@ async def bash_async(
     pump_task = asyncio.create_task(_pump_bash(proc.stdout, capture))
     timed_out = False
     try:
-        if wait_seconds is None:
-            await proc.wait()
-        else:
-            await asyncio.wait_for(proc.wait(), timeout=wait_seconds)
-    except asyncio.TimeoutError:
-        timed_out = True
-        if proc.pid is not None:
+        try:
+            if wait_seconds is None:
+                await proc.wait()
+            else:
+                await asyncio.wait_for(proc.wait(), timeout=wait_seconds)
+        except asyncio.TimeoutError:
+            timed_out = True
+            _kill_process_group(proc)
+            await _reap_process(proc)
+        try:
+            await asyncio.wait_for(pump_task, timeout=1.0)
+        except asyncio.TimeoutError:
+            pump_task.cancel()
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
+                await pump_task
+            except asyncio.CancelledError:
                 pass
         try:
-            await asyncio.wait_for(proc.wait(), timeout=1.0)
-        except asyncio.TimeoutError:
-            pass
-    try:
-        await asyncio.wait_for(pump_task, timeout=1.0)
-    except asyncio.TimeoutError:
+            output_text, _full_path, _last_line_bytes = capture.finish()
+        finally:
+            capture.close()
+        if timed_out:
+            effective = wait_seconds if wait_seconds is not None else timeout
+            label = _format_timeout_seconds(effective) if effective is not None else "unknown"
+            raise ToolError(_append_status(output_text, f"Command timed out after {label} seconds"))
+        exit_code = proc.returncode
+        if exit_code not in (0, None):
+            raise ToolError(_append_status(output_text, f"Command exited with code {exit_code}"))
+        return output_text or "(no output)"
+    except asyncio.CancelledError:
+        _kill_process_group(proc)
         pump_task.cancel()
+        try:
+            await asyncio.shield(_reap_process(proc))
+        except asyncio.CancelledError:
+            pass
         try:
             await pump_task
         except asyncio.CancelledError:
             pass
-    try:
-        output_text, _full_path, _last_line_bytes = capture.finish()
-    finally:
         capture.close()
-    if timed_out:
-        label = _format_timeout_seconds(timeout) if timeout is not None else "unknown"
-        raise ToolError(_append_status(output_text, f"Command timed out after {label} seconds"))
-    exit_code = proc.returncode
-    if exit_code not in (0, None):
-        raise ToolError(_append_status(output_text, f"Command exited with code {exit_code}"))
-    return output_text or "(no output)"
+        raise
 
 
 def bash(
@@ -789,9 +781,12 @@ def bash(
     command: str,
     *,
     timeout: float | None = None,
+    timeout_ms: int | None = None,
 ) -> str:
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(bash_async(settings, command, timeout=timeout))
+        return asyncio.run(
+            bash_async(settings, command, timeout=timeout, timeout_ms=timeout_ms)
+        )
     raise ToolError("bash() cannot be used from a running event loop; use bash_async")

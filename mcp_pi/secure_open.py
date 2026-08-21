@@ -38,9 +38,9 @@ class _OpenHow(ctypes.Structure):
 def relative_under_root(workspace_root: str, user_path: str) -> str:
     """Return a lexical relative path suitable for openat2 from the workspace fd.
 
-    Matches Pi/Node ``path.resolve``: ``.`` / ``..`` are collapsed, and the
-    result is used both as the mutation-lock key and as the openat2 operand.
-    The path is not stripped — trailing spaces are a valid filename.
+    Matches Pi/Node ``path.resolve``: ``.`` / ``..`` are collapsed. The
+    result is the openat2 operand. The path is not stripped — trailing
+    spaces are a valid filename. Mutation locks use ``mutation_lock_key``.
     """
     if "\x00" in user_path:
         raise PathEscapeError("path contains NUL")
@@ -55,6 +55,25 @@ def relative_under_root(workspace_root: str, user_path: str) -> str:
     except ValueError as exc:
         raise PathEscapeError(f"path escapes workspace root: {user_path}") from exc
     text = rel.as_posix()
+    return "." if text == "." else text
+
+
+def mutation_lock_key(workspace_root: str, user_path: str) -> str:
+    """Lock key matching Pi's mutation queue: canonical path when it stays in-root.
+
+    ``f``, ``./f``, and ``dir/../f`` already share a lexical key. If ``link.txt``
+    points at ``real.txt`` inside the workspace, both lock as ``real.txt``.
+    Paths that escape after symlink resolution keep the lexical key; openat2
+    still rejects the I/O.
+    """
+    rel = relative_under_root(workspace_root, user_path)
+    root = workspace_root_path(workspace_root)
+    try:
+        real = Path(os.path.realpath(root / rel))
+        real_rel = real.relative_to(root)
+    except (OSError, ValueError):
+        return rel
+    text = real_rel.as_posix()
     return "." if text == "." else text
 
 

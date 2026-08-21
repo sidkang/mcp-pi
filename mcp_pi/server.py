@@ -192,9 +192,20 @@ def build_server(settings: Settings | None = None) -> FastMCP:
                 description="Timeout in seconds (optional, no default timeout)",
             ),
         ] = None,
+        timeout_ms: Annotated[
+            int | None,
+            Field(
+                default=None,
+                gt=0,
+                description=(
+                    "Deprecated. Timeout in milliseconds. Prefer timeout (seconds). "
+                    "Ignored when timeout is also set."
+                ),
+            ),
+        ] = None,
     ) -> str:
         try:
-            return await bash_async(cfg, command, timeout=timeout)
+            return await bash_async(cfg, command, timeout=timeout, timeout_ms=timeout_ms)
         except (ToolError, PathEscapeError, OSError) as exc:
             raise FastMCPToolError(_error_text(exc)) from exc
 

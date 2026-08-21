@@ -49,7 +49,7 @@ When `MCP_PI_PUBLIC_HOST` + `MCP_PI_PUBLIC_ORIGIN` are set:
 - Dynamic Client Registration (`/register`) is enabled for ChatGPT.
 - DCR clients, access tokens, and refresh tokens persist to `/data/.oauth-clients.json` (`/workspace/host/data/mcp-pi/.oauth-clients.json` on the host). Recreating **only** mcp-pi should keep ChatGPT's connector without a new Allow, as long as the refresh token has not expired (30 days). Authorization codes and in-flight consent rows stay in memory. ChatGPT refreshes access tokens by itself; the owner does not need a periodic Allow.
 - Consent tickets are HMAC-signed with `/data/consent-ticket.key` (random 32 bytes, mode `0600`), independent of the owner password. A missing or unreadable state file fails closed; corrupt JSON is copied to `*.corrupt-<timestamp>` and left in place (startup refuses to wipe it).
-- `read` / `write` / `edit` run off the event loop; `bash` is asyncio. stdout and stderr are merged and tailed to the last 2000 lines or 50KB (a workspace `bash-*.log` holds the rest when truncated). Optional `timeout` is in seconds with no default; values above 600 are rejected rather than silently capped.
+- `read` / `write` / `edit` run off the event loop; `bash` is asyncio. stdout and stderr are merged and tailed to the last 2000 lines or 50KB (a workspace `bash-*.log` holds the rest when truncated). Optional `timeout` is in seconds with no default; deprecated `timeout_ms` (milliseconds) is converted when `timeout` is omitted. Values above 600 seconds are rejected rather than silently capped. Client cancel kills the bash process group.
 
 ### ChatGPT connector form
 
