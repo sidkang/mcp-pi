@@ -12,7 +12,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError as FastMCPToolError
 from mcp.server.fastmcp.utilities.types import Image
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import AnyHttpUrl, Field
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field
 
 from .oauth import build_oauth_provider, register_oauth_http_routes
 from .paths import PathEscapeError
@@ -32,6 +32,25 @@ WRITE_TOOL_DESCRIPTION = (
     "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. "
     "Automatically creates parent directories. Content is UTF-8 text, at most 5242880 characters."
 )
+EDIT_TOOL_DESCRIPTION = (
+    "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, "
+    "non-overlapping region of the original file. If two changes affect the same block or nearby "
+    "lines, merge them into one edit instead of emitting overlapping edits. Do not include large "
+    "unchanged regions just to connect distant changes."
+)
+
+
+class EditReplacement(BaseModel):
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    oldText: str = Field(
+        min_length=1,
+        description=(
+            "Exact text for one targeted replacement. It must be unique in the original file "
+            "and must not overlap with any other edits[].oldText in the same call."
+        ),
+    )
+    newText: str = Field(description="Replacement text for this targeted edit.")
 
 
 def _load_instructions() -> str:
@@ -136,10 +155,24 @@ def build_server(settings: Settings | None = None) -> FastMCP:
         except (ToolError, PathEscapeError, OSError) as exc:
             raise FastMCPToolError(_error_text(exc)) from exc
 
-    @server.tool(name="edit", description="Apply unique string replacements to a text file under the workspace.")
-    async def edit_tool(path: str, edits: list[dict[str, str]]) -> str:
+    @server.tool(name="edit", description=EDIT_TOOL_DESCRIPTION)
+    async def edit_tool(
+        path: str,
+        edits: Annotated[
+            list[EditReplacement],
+            Field(
+                min_length=1,
+                description=(
+                    "One or more targeted replacements. Each edit is matched against the original "
+                    "file, not incrementally. Do not include overlapping or nested edits. If two "
+                    "changes touch the same block or nearby lines, merge them into one edit instead."
+                ),
+            ),
+        ],
+    ) -> str:
         try:
-            return await asyncio.to_thread(edit_file, cfg, path, edits)
+            payload = [item.model_dump() for item in edits]
+            return await asyncio.to_thread(edit_file, cfg, path, payload)
         except (ToolError, PathEscapeError, OSError) as exc:
             raise FastMCPToolError(_error_text(exc)) from exc
 

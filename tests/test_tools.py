@@ -76,7 +76,7 @@ def test_edit_unique_match_success(tmp_path: Path):
     cfg = _settings(tmp_path)
     write_file(cfg, "f.txt", "alpha beta alpha\n")
     # first alpha appears twice — should fail uniqueness
-    with pytest.raises(ToolError, match="2 times|unique"):
+    with pytest.raises(ToolError, match="2 times|unique|occurrences"):
         edit_file(cfg, "f.txt", [{"oldText": "alpha", "newText": "ALPHA"}])
     assert (tmp_path / "f.txt").read_text(encoding="utf-8") == "alpha beta alpha\n"
 
@@ -87,7 +87,7 @@ def test_edit_unique_match_success(tmp_path: Path):
 def test_edit_zero_matches_leaves_file(tmp_path: Path):
     cfg = _settings(tmp_path)
     write_file(cfg, "f.txt", "hello\n")
-    with pytest.raises(ToolError, match="0 times"):
+    with pytest.raises(ToolError, match="find|exact"):
         edit_file(cfg, "f.txt", [{"old_text": "missing", "new_text": "x"}])
     assert (tmp_path / "f.txt").read_text(encoding="utf-8") == "hello\n"
 
@@ -231,9 +231,11 @@ def test_write_edit_preserve_crlf_and_bom(tmp_path: Path) -> None:
 def test_edit_rejects_overlapping_unique_match(tmp_path: Path) -> None:
     cfg = _settings(tmp_path)
     write_file(cfg, "aaa.txt", "aaa")
-    with pytest.raises(ToolError, match="overlapping"):
-        edit_file(cfg, "aaa.txt", [{"oldText": "aa", "newText": "bb"}])
+    with pytest.raises(ToolError, match="unique|occurrences"):
+        edit_file(cfg, "aaa.txt", [{"oldText": "a", "newText": "z"}])
     assert (tmp_path / "aaa.txt").read_text(encoding="utf-8") == "aaa"
+    edit_file(cfg, "aaa.txt", [{"oldText": "aa", "newText": "bb"}])
+    assert (tmp_path / "aaa.txt").read_text(encoding="utf-8") == "bba"
 
 
 def test_concurrent_edits_do_not_clobber(tmp_path: Path) -> None:

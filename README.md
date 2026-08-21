@@ -36,7 +36,7 @@ MCP client (e.g. ChatGPT developer mode)
 | `health` | Static service snapshot |
 | `read` | Read a text/image file (1-indexed `offset`/`limit`; 2000 lines / 51200 bytes of file content) |
 | `write` | Create/overwrite a UTF-8 text file (creates parents; max 5242880 characters) |
-| `edit` | Unique string replace (`oldText` must match exactly once) |
+| `edit` | Unique, non-overlapping replacements against the original file |
 | `bash` | Shell command (`timeout_ms` default 120s) |
 
 Prefer `edit` for small changes, `write` for new files, `bash` for `ls` / `rg` / `git` / tests.

@@ -15,7 +15,7 @@ from typing import Any, Final, Iterator
 from typing_extensions import TypedDict
 
 from . import __version__
-from .paths import PathEscapeError, resolve_workspace_path, workspace_root_path
+from .paths import PathEscapeError, workspace_root_path
 from .sandbox import bash_preexec
 from .secure_open import (
     NotRegularFileError,
@@ -140,38 +140,85 @@ def _looks_binary(raw: bytes) -> bool:
     return (control / len(raw)) > 0.30
 
 
-def _require_regular_file(target: Path, *, path: str, must_exist: bool) -> os.stat_result | None:
-    try:
-        st = target.lstat()
-    except FileNotFoundError:
-        if must_exist:
-            raise ToolError(f"file not found: {path}") from None
-        return None
-    if stat.S_ISLNK(st.st_mode):
-        raise ToolError(f"refusing to follow a dangling or replaced symlink: {path}")
-    if stat.S_ISDIR(st.st_mode):
-        raise ToolError(f"path is a directory; use bash (e.g. ls) instead: {path}")
-    if not stat.S_ISREG(st.st_mode):
-        raise ToolError(f"not a regular file: {path}")
-    return st
+def _strip_bom(text: str) -> tuple[str, str]:
+    if text.startswith("\ufeff"):
+        return "\ufeff", text[1:]
+    return "", text
 
 
-def _unique_start(haystack: str, needle: str) -> int:
-    starts: list[int] = []
-    index = 0
-    while True:
-        found = haystack.find(needle, index)
-        if found < 0:
-            break
-        starts.append(found)
-        index = found + 1
-    if len(starts) == 0:
-        raise ToolError("oldText matched 0 times; file left unchanged")
-    if len(starts) > 1:
-        raise ToolError(
-            f"oldText matched {len(starts)} times including overlapping starts (must be unique); file left unchanged"
-        )
-    return starts[0]
+def _detect_line_ending(content: str) -> str:
+    crlf_at = content.find("\r\n")
+    lf_at = content.find("\n")
+    if lf_at < 0:
+        return "\n"
+    if crlf_at < 0:
+        return "\n"
+    return "\r\n" if crlf_at < lf_at else "\n"
+
+
+def _normalize_to_lf(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _restore_line_endings(text: str, ending: str) -> str:
+    if ending == "\r\n":
+        return text.replace("\n", "\r\n")
+    return text
+
+
+def _apply_independent_edits(content: str, pairs: list[tuple[str, str]], *, path: str) -> str:
+    """Apply Pi-style independent patches against LF-normalized ``content``."""
+    total = len(pairs)
+    normalized: list[tuple[str, str]] = [
+        (_normalize_to_lf(old), _normalize_to_lf(new)) for old, new in pairs
+    ]
+    matches: list[tuple[int, int, int, str]] = []
+    for index, (old, new) in enumerate(normalized):
+        if old == "":
+            if total == 1:
+                raise ToolError(f"oldText must not be empty in {path}.")
+            raise ToolError(f"edits[{index}].oldText must not be empty in {path}.")
+        count = content.count(old)
+        if count == 0:
+            if total == 1:
+                raise ToolError(
+                    f"Could not find the exact text in {path}. "
+                    "The old text must match exactly including all whitespace and newlines."
+                )
+            raise ToolError(
+                f"Could not find edits[{index}] in {path}. "
+                "The oldText must match exactly including all whitespace and newlines."
+            )
+        if count > 1:
+            if total == 1:
+                raise ToolError(
+                    f"Found {count} occurrences of the text in {path}. "
+                    "The text must be unique. Please provide more context to make it unique."
+                )
+            raise ToolError(
+                f"Found {count} occurrences of edits[{index}] in {path}. "
+                "Each oldText must be unique. Please provide more context to make it unique."
+            )
+        start = content.index(old)
+        matches.append((start, start + len(old), index, new))
+    matches.sort(key=lambda item: item[0])
+    for previous, current in zip(matches, matches[1:]):
+        if previous[1] > current[0]:
+            raise ToolError(
+                f"edits[{previous[2]}] and edits[{current[2]}] overlap in {path}. "
+                "Merge them into one edit or target disjoint regions."
+            )
+    result = content
+    for start, end, _index, new in sorted(matches, key=lambda item: item[0], reverse=True):
+        result = result[:start] + new + result[end:]
+    if result == content:
+        if total == 1:
+            raise ToolError(
+                f"No changes made to {path}. The replacement produced identical content. "
+                "This might indicate an issue with special characters or the text not existing as expected."
+            )
+        raise ToolError(f"No changes made to {path}. The replacements produced identical content.")
+    return result
 
 
 def _split_lines_for_counting(content: str) -> list[str]:
@@ -401,22 +448,37 @@ def _normalize_edits(edits: list[dict[str, Any]]) -> list[tuple[str, str]]:
         new = edit.get("newText", edit.get("new_text"))
         if not isinstance(old, str) or not isinstance(new, str):
             raise ToolError(f"edits[{index}] requires oldText/newText strings")
-        if old == "":
-            raise ToolError(f"edits[{index}].oldText must not be empty")
         normalized.append((old, new))
     return normalized
 
 
 def edit_file(settings: Settings, path: str, edits: list[dict[str, Any]]) -> str:
-    rel = relative_under_root(settings.workspace_root, path)
-    target = resolve_workspace_path(settings.workspace_root, path)
     pairs = _normalize_edits(edits)
     if not pairs:
-        raise ToolError("edits must not be empty")
-
+        raise ToolError("Edit tool input is invalid. edits must contain at least one replacement.")
+    rel = relative_under_root(settings.workspace_root, path)
+    if rel in {".", ""}:
+        raise ToolError("cannot edit the workspace root itself")
     with _lock_for(rel):
-        _require_regular_file(target, path=path, must_exist=True)
-        raw = target.read_bytes()
+        try:
+            fd = open_workspace_file(settings.workspace_root, path)
+        except FileNotFoundError:
+            raise ToolError(f"file not found: {path}") from None
+        except PathEscapeError:
+            raise
+        except OSError as exc:
+            raise ToolError(f"cannot edit {path}: {exc.strerror}") from exc
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                raise ToolError(f"path is a directory; use bash (e.g. ls) instead: {path}")
+            if not stat.S_ISREG(st.st_mode):
+                raise ToolError(f"not a regular file: {path}")
+            if st.st_size > _MAX_READ_BYTES:
+                raise ToolError(f"file exceeds {_MAX_READ_BYTES} byte read limit: {path}")
+            raw = _read_fd(fd, st.st_size)
+        finally:
+            os.close(fd)
         if _looks_binary(raw):
             raise ToolError(f"refusing to edit binary or nul-heavy file: {path}")
         try:
@@ -424,16 +486,13 @@ def edit_file(settings: Settings, path: str, edits: list[dict[str, Any]]) -> str
         except UnicodeDecodeError as exc:
             raise ToolError(f"file is not valid UTF-8 text: {path}") from exc
 
-        current = original
-        for index, (old, new) in enumerate(pairs):
-            try:
-                _unique_start(current, old)
-            except ToolError as exc:
-                raise ToolError(f"edits[{index}].{exc}") from exc
-            current = current.replace(old, new, 1)
-
-        write_workspace_bytes(settings.workspace_root, path, current.encode("utf-8"))
-    return f"applied {len(pairs)} edit(s) to {path}"
+        bom, body = _strip_bom(original)
+        ending = _detect_line_ending(body)
+        normalized = _normalize_to_lf(body)
+        updated = _apply_independent_edits(normalized, pairs, path=path)
+        final = bom + _restore_line_endings(updated, ending)
+        write_workspace_bytes(settings.workspace_root, path, final.encode("utf-8"))
+    return f"Successfully replaced {len(pairs)} block(s) in {path}."
 
 
 def _validate_timeout_ms(timeout_ms: int) -> float:

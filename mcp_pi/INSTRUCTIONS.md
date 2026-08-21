@@ -6,7 +6,7 @@ You are operating inside a container workspace. Guest root is `/workspace` (or t
 
 - `read` — read a text file (optional 1-indexed line `offset`/`limit`, minimum 1) or a jpg/png/gif/webp/bmp image. Prefer this over `cat` for file contents. File content is limited to 2000 lines or 51200 bytes; a continuation footer is added separately. The returned text is the file content (plus that footer when truncated), not a synthetic header.
 - `write` — create or overwrite a UTF-8 text file (creates parent directories; max 5242880 characters). Prefer this over shell redirection for file contents.
-- `edit` — apply unique string replacements. Each `oldText` must occur exactly once. Prefer `edit` for small changes; use `write` for new files or full rewrites.
+- `edit` — exact unique replacements against the original file (not cascading). Each `oldText` must match once and edits must not overlap. Prefer `edit` for small changes; use `write` for new files or full rewrites.
 - `bash` — run shell commands with cwd at the workspace root. Use for `ls`, `rg`, `git`, installs, and tests.
 - `health` — static service snapshot for ops/smoke checks.
 
