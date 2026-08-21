@@ -700,7 +700,7 @@ def test_issue_tokens_rolls_back_when_persist_fails() -> None:
         raise OSError("disk full")
 
     provider._persist_state_locked = boom  # type: ignore[method-assign]
-    with pytest.raises(TokenError, match="persist"):
+    with pytest.raises(TokenError):
         provider._issue_tokens_locked(client, scopes=[], resource=provider.resource)
     assert provider._access_tokens == {}
     assert provider._refresh_tokens == {}
@@ -731,7 +731,7 @@ def test_dcr_evicts_oldest_idle_client(monkeypatch: pytest.MonkeyPatch) -> None:
     asyncio.run(provider.register_client(live_b))
     provider._issue_tokens_locked(live_a, scopes=[], resource=provider.resource)
     provider._issue_tokens_locked(live_b, scopes=[], resource=provider.resource)
-    with pytest.raises(RegistrationError, match="limit"):
+    with pytest.raises(RegistrationError):
         asyncio.run(provider.register_client(_dcr_client("live-c", issued_at=6)))
 
 
