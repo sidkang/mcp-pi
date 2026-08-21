@@ -5,21 +5,28 @@ import asyncio
 import logging
 import sys
 from importlib.resources import files
-from typing import Any
+from typing import Annotated, Any
 
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError as FastMCPToolError
+from mcp.server.fastmcp.utilities.types import Image
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import AnyHttpUrl
+from pydantic import AnyHttpUrl, Field
 
 from .oauth import build_oauth_provider, register_oauth_http_routes
 from .paths import PathEscapeError
 from .settings import SERVICE_NAME, Settings, is_loopback_bind, load_settings
-from .tools import ToolError, bash_async, edit_file, health, read_file, write_file
+from .tools import ReadResult, ToolError, bash_async, edit_file, health, read_file, write_file
 
 logger = logging.getLogger(__name__)
 INSTRUCTIONS_RESOURCE = "INSTRUCTIONS.md"
+READ_TOOL_DESCRIPTION = (
+    "Read a file. Supports text and images (jpg, png, gif, webp, bmp). "
+    "Images are returned as attachments. For text files, output is truncated to "
+    "2000 lines or 50KB (whichever is hit first). offset is a 1-indexed line number. "
+    "Use offset/limit for large files. When you need the full file, continue with offset until complete."
+)
 
 
 def _load_instructions() -> str:
@@ -45,6 +52,13 @@ def _transport_security(cfg: Settings) -> TransportSecuritySettings:
         allowed_hosts=allowed_hosts,
         allowed_origins=allowed_origins,
     )
+
+
+def _read_tool_payload(result: ReadResult) -> Any:
+    if result.image is not None:
+        subtype = (result.mime_type or "application/octet-stream").split("/", 1)[-1]
+        return [result.text, Image(data=result.image, format=subtype)]
+    return result.text
 
 
 def _error_text(exc: Exception) -> str:
@@ -89,10 +103,21 @@ def build_server(settings: Settings | None = None) -> FastMCP:
     def health_tool() -> dict[str, Any]:
         return dict(health(cfg))
 
-    @server.tool(name="read", description="Read a text file under the workspace root.")
-    async def read_tool(path: str, offset: int | None = None, limit: int | None = None) -> str:
+    @server.tool(name="read", description=READ_TOOL_DESCRIPTION)
+    async def read_tool(
+        path: str,
+        offset: Annotated[
+            int | None,
+            Field(description="Line number to start reading from (1-indexed)"),
+        ] = None,
+        limit: Annotated[
+            int | None,
+            Field(description="Maximum number of lines to read"),
+        ] = None,
+    ) -> Any:
         try:
-            return await asyncio.to_thread(read_file, cfg, path, offset=offset, limit=limit)
+            result = await asyncio.to_thread(read_file, cfg, path, offset=offset, limit=limit)
+            return _read_tool_payload(result)
         except (ToolError, PathEscapeError, OSError) as exc:
             raise FastMCPToolError(_error_text(exc)) from exc
 

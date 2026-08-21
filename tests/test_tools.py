@@ -54,12 +54,11 @@ def test_read_write_roundtrip(tmp_path: Path):
     cfg = _settings(tmp_path)
     write_file(cfg, "nested/a.txt", "line1\nline2\nline3\n")
     full = read_file(cfg, "nested/a.txt")
-    assert "line1\nline2\nline3\n" in full
-    sliced = read_file(cfg, "nested/a.txt", offset=1, limit=1)
-    assert "lines 2-2 of 3" in sliced
-    assert "line2\n" in sliced
-    assert "line1" not in sliced
-    assert "line3" not in sliced
+    assert full.text == "line1\nline2\nline3\n"
+    sliced = read_file(cfg, "nested/a.txt", offset=2, limit=1)
+    assert sliced.text.startswith("line2")
+    assert "line1" not in sliced.text.split("\n\n[")[0]
+    assert "line3" not in sliced.text.split("\n\n[")[0]
 
 
 def test_read_rejects_directory_and_binary(tmp_path: Path):
@@ -210,6 +209,8 @@ def test_read_validates_offset_before_io_and_caps_size(tmp_path: Path) -> None:
     cfg = _settings(tmp_path)
     with pytest.raises(ToolError, match="offset"):
         read_file(cfg, "missing.txt", offset=-1)
+    with pytest.raises(ToolError, match="offset"):
+        read_file(cfg, "missing.txt", offset=0)
     big = tmp_path / "big.txt"
     big.write_bytes(b"a" * (5 * 1024 * 1024 + 1))
     with pytest.raises(ToolError, match="read limit"):

@@ -6,6 +6,7 @@ import os
 import signal
 import stat
 import threading
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Final
@@ -21,8 +22,11 @@ _MAX_BASH_OUTPUT_BYTES: Final[int] = 50_000
 _MAX_BASH_TIMEOUT_SECONDS: Final[int] = 600
 _DEFAULT_BASH_TIMEOUT_MS: Final[int] = 120_000
 _MAX_READ_BYTES: Final[int] = 5 * 1024 * 1024
+_DEFAULT_READ_MAX_LINES: Final[int] = 2000
+_DEFAULT_READ_MAX_BYTES: Final[int] = 50 * 1024
 _MAX_WRITE_CHARS: Final[int] = 5 * 1024 * 1024
 _STREAM_CHUNK: Final[int] = 65_536
+_PNG_SIGNATURE: Final[bytes] = b"\x89PNG\r\n\x1a\n"
 
 _path_lock_guard = threading.Lock()
 _path_locks: dict[str, threading.RLock] = {}
@@ -30,6 +34,16 @@ _path_locks: dict[str, threading.RLock] = {}
 
 class ToolError(ValueError):
     """User-facing tool failure."""
+
+
+@dataclass(frozen=True)
+class ReadResult:
+    """Caller-visible `read` result. Text includes any continuation footer."""
+
+    text: str
+    truncated: bool = False
+    mime_type: str | None = None
+    image: bytes | None = None
 
 
 class HealthResult(TypedDict):
@@ -155,18 +169,103 @@ def _unique_start(haystack: str, needle: str) -> int:
     return starts[0]
 
 
+def _format_size(byte_count: int) -> str:
+    if byte_count < 1024:
+        return f"{byte_count}B"
+    if byte_count < 1024 * 1024:
+        return f"{byte_count / 1024:.1f}KB"
+    return f"{byte_count / (1024 * 1024):.1f}MB"
+
+
+def _split_lines_for_counting(content: str) -> list[str]:
+    if content == "":
+        return []
+    lines = content.split("\n")
+    if content.endswith("\n"):
+        lines.pop()
+    return lines
+
+
+def _truncate_head(
+    content: str,
+    *,
+    max_lines: int = _DEFAULT_READ_MAX_LINES,
+    max_bytes: int = _DEFAULT_READ_MAX_BYTES,
+) -> dict[str, Any]:
+    total_bytes = len(content.encode("utf-8"))
+    lines = _split_lines_for_counting(content)
+    total_lines = len(lines)
+    if total_lines <= max_lines and total_bytes <= max_bytes:
+        return {
+            "content": content,
+            "truncated": False,
+            "truncated_by": None,
+            "output_lines": total_lines,
+            "first_line_exceeds": False,
+        }
+    first_line_bytes = len(lines[0].encode("utf-8")) if lines else 0
+    if lines and first_line_bytes > max_bytes:
+        return {
+            "content": "",
+            "truncated": True,
+            "truncated_by": "bytes",
+            "output_lines": 0,
+            "first_line_exceeds": True,
+        }
+    output_lines: list[str] = []
+    output_bytes = 0
+    truncated_by = "lines"
+    for index, line in enumerate(lines):
+        if index >= max_lines:
+            truncated_by = "lines"
+            break
+        line_bytes = len(line.encode("utf-8")) + (1 if index > 0 else 0)
+        if output_bytes + line_bytes > max_bytes:
+            truncated_by = "bytes"
+            break
+        output_lines.append(line)
+        output_bytes += line_bytes
+    else:
+        if len(output_lines) >= max_lines:
+            truncated_by = "lines"
+    if len(output_lines) >= max_lines and output_bytes <= max_bytes:
+        truncated_by = "lines"
+    return {
+        "content": "\n".join(output_lines),
+        "truncated": True,
+        "truncated_by": truncated_by,
+        "output_lines": len(output_lines),
+        "first_line_exceeds": False,
+    }
+
+
+def _detect_image_mime(raw: bytes) -> str | None:
+    if len(raw) >= 3 and raw.startswith(b"\xff\xd8\xff"):
+        if len(raw) > 3 and raw[3] == 0xF7:
+            return None
+        return "image/jpeg"
+    if raw.startswith(_PNG_SIGNATURE):
+        return "image/png"
+    if raw.startswith(b"GIF"):
+        return "image/gif"
+    if len(raw) >= 12 and raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw.startswith(b"BM"):
+        return "image/bmp"
+    return None
+
+
 def read_file(
     settings: Settings,
     path: str,
     *,
     offset: int | None = None,
     limit: int | None = None,
-) -> str:
-    start = 0 if offset is None else offset
-    if start < 0:
-        raise ToolError("offset must be >= 0")
-    if limit is not None and limit < 0:
-        raise ToolError("limit must be >= 0")
+) -> ReadResult:
+    if offset is not None and offset < 1:
+        raise ToolError("offset must be >= 1")
+    if limit is not None and limit < 1:
+        raise ToolError("limit must be >= 1")
 
     target = resolve_workspace_path(settings.workspace_root, path)
     with _lock_for(target):
@@ -176,6 +275,9 @@ def read_file(
             raise ToolError(f"file exceeds {_MAX_READ_BYTES} byte read limit: {path}")
 
         raw = target.read_bytes()
+        mime = _detect_image_mime(raw)
+        if mime is not None:
+            return ReadResult(text=f"Read image file [{mime}]", mime_type=mime, image=raw)
         if _looks_binary(raw):
             raise ToolError(f"refusing to read binary or nul-heavy file: {path}")
         try:
@@ -183,11 +285,60 @@ def read_file(
         except UnicodeDecodeError as exc:
             raise ToolError(f"file is not valid UTF-8 text: {path}") from exc
 
-        lines = text.splitlines(keepends=True)
-        end = len(lines) if limit is None else min(len(lines), start + limit)
-        selected = lines[start:end]
-        header = f"# {path} lines {start + 1}-{end} of {len(lines)}\n"
-        return header + "".join(selected)
+        all_lines = text.split("\n")
+        total_file_lines = len(all_lines)
+        start_line = 0 if offset is None else offset - 1
+        start_display = start_line + 1
+        if start_line >= total_file_lines:
+            raise ToolError(
+                f"Offset {offset} is beyond end of file ({total_file_lines} lines total)"
+            )
+
+        user_limited_lines: int | None = None
+        if limit is not None:
+            end_line = min(start_line + limit, total_file_lines)
+            selected = "\n".join(all_lines[start_line:end_line])
+            user_limited_lines = end_line - start_line
+        else:
+            selected = "\n".join(all_lines[start_line:])
+
+        truncation = _truncate_head(selected)
+        if truncation["first_line_exceeds"]:
+            first_size = _format_size(len(all_lines[start_line].encode("utf-8")))
+            return ReadResult(
+                text=(
+                    f"[Line {start_display} is {first_size}, exceeds "
+                    f"{_format_size(_DEFAULT_READ_MAX_BYTES)} limit. "
+                    f"Use bash: sed -n '{start_display}p' {path} | head -c {_DEFAULT_READ_MAX_BYTES}]"
+                ),
+                truncated=True,
+            )
+        if truncation["truncated"]:
+            end_display = start_display + truncation["output_lines"] - 1
+            next_offset = end_display + 1
+            output = truncation["content"]
+            if truncation["truncated_by"] == "lines":
+                output += (
+                    f"\n\n[Showing lines {start_display}-{end_display} of {total_file_lines}. "
+                    f"Use offset={next_offset} to continue.]"
+                )
+            else:
+                output += (
+                    f"\n\n[Showing lines {start_display}-{end_display} of {total_file_lines} "
+                    f"({_format_size(_DEFAULT_READ_MAX_BYTES)} limit). "
+                    f"Use offset={next_offset} to continue.]"
+                )
+            return ReadResult(text=output, truncated=True)
+        if user_limited_lines is not None and start_line + user_limited_lines < total_file_lines:
+            remaining = total_file_lines - (start_line + user_limited_lines)
+            next_offset = start_line + user_limited_lines + 1
+            return ReadResult(
+                text=(
+                    f"{truncation['content']}\n\n"
+                    f"[{remaining} more lines in file. Use offset={next_offset} to continue.]"
+                ),
+            )
+        return ReadResult(text=truncation["content"])
 
 
 def write_file(settings: Settings, path: str, content: str) -> str:
