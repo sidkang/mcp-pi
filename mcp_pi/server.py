@@ -28,6 +28,10 @@ READ_TOOL_DESCRIPTION = (
     "added separately. offset is a 1-indexed line number (minimum 1). "
     "Use offset/limit for large files. When you need the full file, continue with offset until complete."
 )
+WRITE_TOOL_DESCRIPTION = (
+    "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. "
+    "Automatically creates parent directories. Content is UTF-8 text, at most 5242880 characters."
+)
 
 
 def _load_instructions() -> str:
@@ -122,8 +126,11 @@ def build_server(settings: Settings | None = None) -> FastMCP:
         except (ToolError, PathEscapeError, OSError) as exc:
             raise FastMCPToolError(_error_text(exc)) from exc
 
-    @server.tool(name="write", description="Create or overwrite a text file under the workspace root.")
-    async def write_tool(path: str, content: str) -> str:
+    @server.tool(name="write", description=WRITE_TOOL_DESCRIPTION)
+    async def write_tool(
+        path: str,
+        content: Annotated[str, Field(description="UTF-8 file content to write")],
+    ) -> str:
         try:
             return await asyncio.to_thread(write_file, cfg, path, content)
         except (ToolError, PathEscapeError, OSError) as exc:

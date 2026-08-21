@@ -17,7 +17,12 @@ from typing_extensions import TypedDict
 from . import __version__
 from .paths import PathEscapeError, resolve_workspace_path, workspace_root_path
 from .sandbox import bash_preexec
-from .secure_open import open_workspace_file, relative_under_root
+from .secure_open import (
+    NotRegularFileError,
+    open_workspace_file,
+    relative_under_root,
+    write_workspace_bytes,
+)
 from .settings import SERVICE_NAME, Settings, bash_subprocess_env
 
 _MAX_BASH_OUTPUT_BYTES: Final[int] = 50_000
@@ -149,23 +154,6 @@ def _require_regular_file(target: Path, *, path: str, must_exist: bool) -> os.st
     if not stat.S_ISREG(st.st_mode):
         raise ToolError(f"not a regular file: {path}")
     return st
-
-
-def _atomic_write_bytes(target: Path, data: bytes) -> None:
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, target)
-    except Exception:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise
 
 
 def _unique_start(haystack: str, needle: str) -> int:
@@ -378,23 +366,29 @@ def read_file(
 
 
 def write_file(settings: Settings, path: str, content: str) -> str:
+    if "\x00" in content:
+        raise ToolError("refusing to write NUL bytes")
     if len(content) > _MAX_WRITE_CHARS:
         raise ToolError(f"content exceeds {_MAX_WRITE_CHARS} character write limit")
     rel = relative_under_root(settings.workspace_root, path)
-    target = resolve_workspace_path(settings.workspace_root, path)
-    root = workspace_root_path(settings.workspace_root)
-    if target == root:
+    if rel in {".", ""}:
         raise ToolError("cannot write the workspace root itself")
-    parent = target.parent
-    try:
-        parent.relative_to(root)
-    except ValueError as exc:
-        raise PathEscapeError(f"parent path escapes workspace root: {path}") from exc
-
+    data = content.encode("utf-8")
     with _lock_for(rel):
-        _require_regular_file(target, path=path, must_exist=False)
-        parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write_bytes(target, content.encode("utf-8"))
+        try:
+            write_workspace_bytes(settings.workspace_root, path, data)
+        except FileNotFoundError:
+            raise ToolError(f"file not found: {path}") from None
+        except IsADirectoryError:
+            raise ToolError(f"path is a directory; use bash (e.g. ls) instead: {path}") from None
+        except NotADirectoryError:
+            raise ToolError(f"parent path is not a directory: {path}") from None
+        except NotRegularFileError:
+            raise ToolError(f"not a regular file: {path}") from None
+        except PathEscapeError:
+            raise
+        except OSError as exc:
+            raise ToolError(f"cannot write {path}: {exc.strerror}") from exc
     return f"wrote {len(content)} characters to {path}"
 
 
@@ -438,7 +432,7 @@ def edit_file(settings: Settings, path: str, edits: list[dict[str, Any]]) -> str
                 raise ToolError(f"edits[{index}].{exc}") from exc
             current = current.replace(old, new, 1)
 
-        _atomic_write_bytes(target, current.encode("utf-8"))
+        write_workspace_bytes(settings.workspace_root, path, current.encode("utf-8"))
     return f"applied {len(pairs)} edit(s) to {path}"
 
 
