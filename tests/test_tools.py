@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -128,10 +129,63 @@ def test_bash_timeout(tmp_path: Path):
     assert "timed out" in result["stderr"]
 
 
-def test_bash_does_not_inherit_owner_password(tmp_path: Path, monkeypatch):
+def test_bash_does_not_inherit_owner_password(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MCP_PI_OAUTH_OWNER_PASSWORD", "test-owner-password-ok")
     monkeypatch.setenv("MCP_PI_OAUTH_OWNER_PASSWORD_FILE", "/tmp/should-not-leak")
     result = bash(_settings(tmp_path), "printenv")
     assert result["exit_code"] == 0
     assert "test-owner-password-ok" not in result["stdout"]
     assert "MCP_PI_OAUTH_OWNER_PASSWORD" not in result["stdout"]
+
+
+def test_workspace_writes_keep_process_uid(tmp_path: Path) -> None:
+    cfg = _settings(tmp_path)
+    write_file(cfg, "owned.txt", "x\n")
+    written = tmp_path / "owned.txt"
+    assert written.stat().st_uid == os.getuid()
+    assert written.stat().st_gid == os.getgid()
+    result = bash(cfg, "touch from-bash.txt && id -u && id -g")
+    assert result["exit_code"] == 0
+    bash_file = tmp_path / "from-bash.txt"
+    assert bash_file.is_file()
+    assert bash_file.stat().st_uid == os.getuid()
+    assert bash_file.stat().st_gid == os.getgid()
+    assert str(os.getuid()) in result["stdout"]
+
+
+def test_bash_cannot_read_oauth_data_dir(tmp_path: Path) -> None:
+    cfg = _settings(tmp_path)
+    # Must not live under /tmp: bash Landlock allows /tmp for mktemp.
+    secret_dir = Path.home() / "mcp-pi-oauth-test-data"
+    secret_dir.mkdir(exist_ok=True)
+    secret = secret_dir / "owner-password"
+    secret.write_text("should-not-leak-via-bash", encoding="utf-8")
+    secret.chmod(0o600)
+    try:
+        result = bash(cfg, f"cat {secret}")
+        assert "should-not-leak-via-bash" not in (result["stdout"] or "")
+        assert "should-not-leak-via-bash" not in (result["stderr"] or "")
+        assert result["exit_code"] != 0
+    finally:
+        secret.unlink(missing_ok=True)
+        try:
+            secret_dir.rmdir()
+        except OSError:
+            pass
+
+
+def test_read_cannot_open_oauth_data_dir(tmp_path: Path) -> None:
+    cfg = _settings(tmp_path)
+    secret_dir = Path.home() / "mcp-pi-oauth-test-data"
+    secret_dir.mkdir(exist_ok=True)
+    secret = secret_dir / "owner-password"
+    secret.write_text("should-not-leak-via-read", encoding="utf-8")
+    try:
+        with pytest.raises(PathEscapeError):
+            read_file(cfg, str(secret))
+    finally:
+        secret.unlink(missing_ok=True)
+        try:
+            secret_dir.rmdir()
+        except OSError:
+            pass

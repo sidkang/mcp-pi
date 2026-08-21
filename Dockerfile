@@ -1,3 +1,6 @@
+# Remain uid 0. Rootless Docker maps that to the host dockerd user who
+# owns the /workspace bind. Do not USER 1000: new files would get a
+# subordinate host uid the agent cannot use. Bash is Landlock'd instead.
 FROM python:3.12-slim
 
 WORKDIR /app

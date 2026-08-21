@@ -82,7 +82,8 @@ Process liveness: container running + TCP accept on `mcp-pi:8765` from another c
 - Compose sets `MCP_PI_HOST=0.0.0.0` so Docker DNS can reach the process.
 - Allowed bind hosts: `127.0.0.1`, `localhost`, `::1`, `0.0.0.0`, `::`.
 - Binding `0.0.0.0` / `::` **requires** OAuth (public origin + owner password). Anonymous MCP is loopback-only.
-- The container entrypoint copies the owner password into a temp file and `unset`s `MCP_PI_OAUTH_OWNER_PASSWORD` before exec. The Python process then reads and deletes that file, so `bash` / `printenv` / `/proc/1/environ` cannot recover it.
+- The container entrypoint copies the owner password into a temp file and `unset`s `MCP_PI_OAUTH_OWNER_PASSWORD` before exec. The Python process then reads and deletes that file, so `printenv` / `/proc/1/environ` cannot recover it.
+- The server stays **uid 0** so bind-mounted workspace files keep the host dockerd user's ownership (rootless Docker). Do not switch the image to `USER 1000`. `bash` children apply a Landlock allow-list (`/workspace`, `/tmp`, plus system dirs) so they cannot read `/data` even as the same uid. File tools still reject paths outside `workspace_root`.
 - Do not publish `8765` on the host; use `http://mcp-pi:8765` on the `services` network.
 
 ## Public Host / Origin

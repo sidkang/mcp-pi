@@ -5,12 +5,14 @@ import os
 import signal
 import subprocess
 from datetime import datetime, timezone
+from subprocess import SubprocessError
 from typing import Any, Final
 
 from typing_extensions import TypedDict
 
 from . import __version__
 from .paths import PathEscapeError, resolve_workspace_path, workspace_root_path
+from .sandbox import SandboxError, bash_preexec
 from .settings import SERVICE_NAME, Settings, subprocess_env
 
 _MAX_BASH_OUTPUT_CHARS: Final[int] = 200_000
@@ -192,8 +194,12 @@ def bash(
         "text": True,
         "start_new_session": True,
         "env": subprocess_env(),
+        "preexec_fn": bash_preexec(str(root)),
     }
-    proc = subprocess.Popen(**popen_kwargs)
+    try:
+        proc = subprocess.Popen(**popen_kwargs)
+    except SubprocessError as exc:
+        raise ToolError(f"bash sandbox failed: {exc}") from exc
     timed_out = False
     try:
         stdout, stderr = proc.communicate(timeout=wait_seconds)
