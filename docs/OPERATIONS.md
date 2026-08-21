@@ -11,7 +11,12 @@ docker compose -p services --env-file /home/dev/.compose.env \
   -f /workspace/services/compose.yml up -d --build mcp-pi
 ```
 
-The owner password is **not** in `/home/dev/.compose.env`. Compose loads the gitignored overlay `../mcp-pi/.oauth.env` via the service `env_file` (`required: false`). Create that file with `MCP_PI_OAUTH_OWNER_PASSWORD=...` (mode `0600`) before the first public start.
+The owner password and OAuth state are **not** in the guest workspace. On this box they live with the other gateway secrets/data:
+
+- Password: host `/workspace/host/init/.env` (`MCP_PI_OAUTH_OWNER_PASSWORD`) and `/workspace/host/data/mcp-pi/owner-password`
+- Clients/tokens: `/workspace/host/data/mcp-pi/.oauth-clients.json` (container `/data`, mode `0600`)
+
+Compose sets `MCP_PI_OAUTH_OWNER_PASSWORD_FILE=/data/owner-password` so an Agent recreate (which cannot write the read-only `/home/dev/.compose.env`) still starts. Do not put these files under `/workspace/devs`.
 
 The repo also has `compose.yaml` for a standalone project. Both use `container_name: mcp-pi` — do not run them at the same time.
 
@@ -38,11 +43,11 @@ Tunnel origin: forward the **hostname** to `http://mcp-pi:8765` (all paths). Dis
 When `MCP_PI_PUBLIC_HOST` + `MCP_PI_PUBLIC_ORIGIN` are set:
 
 - OAuth is **mandatory**. `MCP_PI_OAUTH_ENABLED=0` is rejected.
-- `MCP_PI_OAUTH_OWNER_PASSWORD` is required (min 16 characters). Store it only in the gitignored overlay `/workspace/mcp-pi/.oauth.env` (Compose `env_file`). Never commit it. Putting it in `/home/dev/.compose.env` does not reach this container unless you also add it to `.oauth.env`.
-- Recreating the container without that variable will fail startup (public origin requires OAuth). The services stack loads `.oauth.env` automatically when the file exists.
+- `MCP_PI_OAUTH_OWNER_PASSWORD` is required (min 16 characters). On this box store it in host `/workspace/host/init/.env` and `/workspace/host/data/mcp-pi/owner-password`. Never commit it. Do not leave it under the ChatGPT workspace bind.
+- Recreating the container without a password file/env will fail startup (public origin requires OAuth).
 - mcp-pi is both Authorization Server and Resource Server (single-user).
 - Dynamic Client Registration (`/register`) is enabled for ChatGPT.
-- DCR clients, access tokens, and refresh tokens persist to `/workspace/.oauth-clients.json` (mode `0600`, not in git). Recreating **only** mcp-pi should keep ChatGPT's connector without a new Allow, as long as the refresh token has not expired (30 days) and ChatGPT has already completed one token exchange **after** this persist format is running. Authorization codes and in-flight consent rows stay in memory. ChatGPT refreshes access tokens by itself; the owner does not need a periodic Allow.
+- DCR clients, access tokens, and refresh tokens persist to `/data/.oauth-clients.json` (`/workspace/host/data/mcp-pi/.oauth-clients.json` on the host). Recreating **only** mcp-pi should keep ChatGPT's connector without a new Allow, as long as the refresh token has not expired (30 days). Authorization codes and in-flight consent rows stay in memory. ChatGPT refreshes access tokens by itself; the owner does not need a periodic Allow.
 
 ### ChatGPT connector form
 
@@ -63,7 +68,7 @@ Optional: `MCP_PI_OAUTH_REDIRECT_HOSTS` — comma-separated host suffixes. Defau
 
 `Dockerfile` installs the Python package at **build** time (`COPY mcp_pi` + `pip install .`). Changing `mcp_pi/` on the host does **not** update a running container and does **not** corrupt the image; the image is just stale until rebuild.
 
-`/workspace` is a bind mount of the **guest workspace** (code ChatGPT should edit). On this box that is host `devs`. Those files are live. That is a different tree from the installed server unless you pointed `MCP_PI_HOST_WORKSPACE` at this repo.
+`/workspace` is a bind mount of the **guest workspace** (code ChatGPT should edit). On this box that is host `devs`. OAuth secrets are a separate bind: host `/workspace/host/data/mcp-pi` → `/data`.
 
 ## Health
 
