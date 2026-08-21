@@ -159,9 +159,49 @@ def scrub_secret_environ(*, environ: dict[str, str] | None = None) -> None:
 
 
 def subprocess_env() -> dict[str, str]:
-    """Environment for child processes: never inherit the owner password."""
+    """Environment for the server process after startup: never keep the owner password."""
     env = dict(os.environ)
     scrub_secret_environ(environ=env)
+    return env
+
+
+_BASH_ENV_ALLOW: Final[frozenset[str]] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "LANG",
+        "TERM",
+        "TZ",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "XDG_RUNTIME_DIR",
+        "HOSTNAME",
+        "SHLVL",
+    }
+)
+
+
+def bash_subprocess_env(workspace_root: Path | str) -> dict[str, str]:
+    """Allow-listed environment for Landlock'd bash children.
+
+    Secrets and unrelated process env (including ``MCP_PI_*``) are not copied.
+    ``HOME`` / ``PWD`` point at the workspace so profile-less bash stays inside
+    a Landlock-writable tree.
+    """
+    env: dict[str, str] = {}
+    for key, value in os.environ.items():
+        if key in _BASH_ENV_ALLOW or key.startswith("LC_"):
+            env[key] = value
+    root = str(Path(workspace_root).resolve())
+    env["HOME"] = root
+    env["PWD"] = root
+    env.setdefault("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    env.setdefault("LANG", "C.UTF-8")
+    env.setdefault("TERM", "xterm")
     return env
 
 

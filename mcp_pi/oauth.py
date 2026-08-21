@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import secrets
+import shutil
 import threading
 import time
 from dataclasses import dataclass
@@ -47,11 +48,13 @@ from .settings import Settings
 logger = logging.getLogger(__name__)
 
 MAX_CLIENTS = 256
+MAX_TOKENS = 256
 AUTH_CODE_TTL_SECONDS = 300
 ACCESS_TOKEN_TTL_SECONDS = 3600
 REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600
 CONSENT_TX_TTL_SECONDS = 600
 CONSENT_FAILURE_LIMIT = 10
+CONSENT_GLOBAL_FAILURE_LIMIT = 50
 CONSENT_FAILURE_WINDOW_SECONDS = 15 * 60
 REGISTER_LIMIT = 30
 REGISTER_WINDOW_SECONDS = 15 * 60
@@ -59,11 +62,79 @@ MAX_PENDING_TX = 256
 CONSENT_PATH = "/consent"
 _TICKET_VERSION = 1
 _STATE_VERSION = 2
+_SUPPORTED_STATE_VERSIONS = frozenset({1, 2})
 _DEFAULT_CLIENTS_PATH = "/workspace/.oauth-clients.json"
+_TICKET_KEY_NAME = "consent-ticket.key"
 
 
 def _clients_path() -> Path:
     return Path(os.environ.get("MCP_PI_OAUTH_CLIENTS_PATH") or _DEFAULT_CLIENTS_PATH)
+
+
+def _consent_ticket_key_path() -> Path:
+    return _clients_path().parent / _TICKET_KEY_NAME
+
+
+def _load_or_create_ticket_key() -> bytes:
+    """Independent HMAC key for consent tickets (not derived from the owner password)."""
+    path = _consent_ticket_key_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        raw = b""
+    except OSError as exc:
+        raise RuntimeError(f"unable to read consent ticket key: {path}") from exc
+    if len(raw) >= 32:
+        return raw[:32]
+    if raw:
+        raise RuntimeError(f"consent ticket key is truncated: {path}")
+    key = secrets.token_bytes(32)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    try:
+        fd = os.open(str(path), flags, 0o600)
+    except FileExistsError:
+        existing = path.read_bytes()
+        if len(existing) >= 32:
+            return existing[:32]
+        raise RuntimeError(f"consent ticket key is truncated: {path}") from None
+    except OSError as exc:
+        raise RuntimeError(f"unable to create consent ticket key: {path}") from exc
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(key)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError as exc:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        raise RuntimeError(f"unable to write consent ticket key: {path}") from exc
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return key
+
+
+def _quarantine_corrupt_state(path: Path) -> None:
+    dest = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
+    try:
+        shutil.copy2(path, dest)
+        logger.error("event=oauth_state_corrupt path=%s quarantined=%s", path, dest)
+    except OSError:
+        logger.error("event=oauth_state_corrupt path=%s quarantine_failed=1", path)
+
+
+def _client_issued_at(client: OAuthClientInformationFull) -> float:
+    issued = getattr(client, "client_id_issued_at", None)
+    if issued is None:
+        return 0.0
+    try:
+        return float(issued)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _dump_access_token(token: AccessToken) -> dict[str, Any]:
@@ -280,10 +351,12 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
         self._access_to_refresh: dict[str, str] = {}
         self._refresh_to_access: dict[str, str] = {}
         self._consent_failures: list[float] = []
+        self._consent_failures_tx: dict[str, list[float]] = {}
+        self._consent_failures_client: dict[str, list[float]] = {}
         self._register_times: list[float] = []
         self._used_tx: dict[str, float] = {}
         self._completed_redirects: dict[str, tuple[str, float]] = {}
-        self._ticket_key = hashlib.sha256(b"mcp-pi-consent-v1|" + owner_password.encode("utf-8")).digest()
+        self._ticket_key = _load_or_create_ticket_key()
         self._load_state_locked()
         if _clients_path().is_file():
             self._persist_state_locked()
@@ -340,10 +413,16 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
 
     def _load_state_locked(self) -> None:
         path = _clients_path()
+        if not path.is_file():
+            return
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return
+        except json.JSONDecodeError as exc:
+            _quarantine_corrupt_state(path)
+            raise RuntimeError(f"oauth state file is corrupt (left in place): {path}") from exc
+        except OSError as exc:
+            raise RuntimeError(f"unable to read oauth state: {path}") from exc
+
         clients_raw: list[Any] = []
         access_raw: list[Any] = []
         refresh_raw: list[Any] = []
@@ -351,15 +430,24 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
         if isinstance(raw, list):
             clients_raw = raw
         elif isinstance(raw, dict):
+            version = raw.get("version", _STATE_VERSION)
+            if version not in _SUPPORTED_STATE_VERSIONS:
+                _quarantine_corrupt_state(path)
+                raise RuntimeError(f"unsupported oauth state version {version!r}: {path}")
             clients_raw = raw.get("clients") or []
             access_raw = raw.get("access_tokens") or []
             refresh_raw = raw.get("refresh_tokens") or []
             mapping_raw = raw.get("access_to_refresh") or {}
         else:
-            return
+            _quarantine_corrupt_state(path)
+            raise RuntimeError(f"oauth state file has an invalid top-level type: {path}")
+
         now = time.time()
         if isinstance(clients_raw, list):
             for item in clients_raw:
+                if len(self._clients) >= MAX_CLIENTS:
+                    logger.warning("event=oauth_state_clients_capped max=%s", MAX_CLIENTS)
+                    break
                 try:
                     client = OAuthClientInformationFull.model_validate(item)
                 except Exception:
@@ -367,6 +455,9 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
                 self._clients[client.client_id] = client
         if isinstance(access_raw, list):
             for item in access_raw:
+                if len(self._access_tokens) >= MAX_TOKENS:
+                    logger.warning("event=oauth_state_access_capped max=%s", MAX_TOKENS)
+                    break
                 token = _load_access_token(item, now=now)
                 if token is None:
                     continue
@@ -375,6 +466,9 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
                 self._access_tokens[token.token] = token
         if isinstance(refresh_raw, list):
             for item in refresh_raw:
+                if len(self._refresh_tokens) >= MAX_TOKENS:
+                    logger.warning("event=oauth_state_refresh_capped max=%s", MAX_TOKENS)
+                    break
                 token = _load_refresh_token(item, now=now)
                 if token is None:
                     continue
@@ -398,21 +492,24 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
 
     def _persist_state_locked(self) -> None:
         path = _clients_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": _STATE_VERSION,
+            "clients": [client.model_dump(mode="json") for client in self._clients.values()],
+            "access_tokens": [_dump_access_token(token) for token in self._access_tokens.values()],
+            "refresh_tokens": [_dump_refresh_token(token) for token in self._refresh_tokens.values()],
+            "access_to_refresh": dict(self._access_to_refresh),
+        }
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        tmp.chmod(0o600)
+        tmp.replace(path)
+
+    def _persist_purge_locked(self) -> None:
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {
-                "version": _STATE_VERSION,
-                "clients": [client.model_dump(mode="json") for client in self._clients.values()],
-                "access_tokens": [_dump_access_token(token) for token in self._access_tokens.values()],
-                "refresh_tokens": [_dump_refresh_token(token) for token in self._refresh_tokens.values()],
-                "access_to_refresh": dict(self._access_to_refresh),
-            }
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(payload), encoding="utf-8")
-            tmp.chmod(0o600)
-            tmp.replace(path)
+            self._persist_state_locked()
         except OSError:
-            logger.warning("event=oauth_state_persist_failed path=%s", path)
+            logger.warning("event=oauth_state_persist_failed path=%s", _clients_path())
 
     def _completed_redirect_locked(self, tx: str, now: float) -> str | None:
         decoded = decode_consent_ticket(tx, key=self._ticket_key, now=now)
@@ -431,18 +528,50 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
             self._purge_expired_locked()
             return self._completed_redirect_locked(tx, time.time())
 
-    def _record_consent_failure_locked(self) -> None:
-        now = time.time()
-        self._consent_failures.append(now)
+    def _prune_failure_times(self, times: list[float], now: float) -> list[float]:
         cutoff = now - CONSENT_FAILURE_WINDOW_SECONDS
-        self._consent_failures = [t for t in self._consent_failures if t >= cutoff]
+        return [stamp for stamp in times if stamp >= cutoff]
+
+    def _record_consent_failure_locked(self, *, tx_id: str, client_id: str) -> None:
+        now = time.time()
+        self._consent_failures = self._prune_failure_times(self._consent_failures, now)
+        self._consent_failures.append(now)
+        if tx_id:
+            bucket = self._prune_failure_times(self._consent_failures_tx.get(tx_id, []), now)
+            bucket.append(now)
+            self._consent_failures_tx[tx_id] = bucket
+        if client_id:
+            bucket = self._prune_failure_times(self._consent_failures_client.get(client_id, []), now)
+            bucket.append(now)
+            self._consent_failures_client[client_id] = bucket
+
+    def _consent_limited_locked(self, *, tx_id: str, client_id: str, now: float) -> bool:
+        if tx_id:
+            tx_times = self._prune_failure_times(self._consent_failures_tx.get(tx_id, []), now)
+            self._consent_failures_tx[tx_id] = tx_times
+            if len(tx_times) >= CONSENT_FAILURE_LIMIT:
+                return True
+        if client_id:
+            client_times = self._prune_failure_times(self._consent_failures_client.get(client_id, []), now)
+            self._consent_failures_client[client_id] = client_times
+            if len(client_times) >= CONSENT_FAILURE_LIMIT:
+                return True
+        global_times = self._prune_failure_times(self._consent_failures, now)
+        self._consent_failures = global_times
+        return len(global_times) >= CONSENT_GLOBAL_FAILURE_LIMIT
 
     def consent_rate_limited(self) -> bool:
         with self._lock:
             now = time.time()
-            cutoff = now - CONSENT_FAILURE_WINDOW_SECONDS
-            self._consent_failures = [t for t in self._consent_failures if t >= cutoff]
-            return len(self._consent_failures) >= CONSENT_FAILURE_LIMIT
+            self._consent_failures = self._prune_failure_times(self._consent_failures, now)
+            return len(self._consent_failures) >= CONSENT_GLOBAL_FAILURE_LIMIT
+
+    def _client_has_live_tokens_locked(self, client_id: str) -> bool:
+        if any(token.client_id == client_id for token in self._access_tokens.values()):
+            return True
+        if any(token.client_id == client_id for token in self._refresh_tokens.values()):
+            return True
+        return False
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         with self._lock:
@@ -459,16 +588,35 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
                     error="invalid_client_metadata",
                     error_description="client registration rate limit reached",
                 )
-            if len(self._clients) >= MAX_CLIENTS:
-                raise RegistrationError(
-                    error="invalid_client_metadata",
-                    error_description="client registration limit reached",
-                )
             for uri in client_info.redirect_uris:
                 validate_redirect_uri(str(uri), allow_suffixes=self.redirect_hosts)
+            evicted: tuple[str, OAuthClientInformationFull] | None = None
+            if len(self._clients) >= MAX_CLIENTS:
+                idle = [
+                    cid for cid in self._clients if not self._client_has_live_tokens_locked(cid)
+                ]
+                if not idle:
+                    raise RegistrationError(
+                        error="invalid_client_metadata",
+                        error_description="client registration limit reached",
+                    )
+                oldest = min(idle, key=lambda cid: _client_issued_at(self._clients[cid]))
+                evicted = (oldest, self._clients.pop(oldest))
             self._clients[client_info.client_id] = client_info
             self._register_times.append(time.time())
-            self._persist_state_locked()
+            try:
+                self._persist_state_locked()
+            except OSError as exc:
+                self._clients.pop(client_info.client_id, None)
+                if evicted is not None:
+                    self._clients[evicted[0]] = evicted[1]
+                if self._register_times:
+                    self._register_times.pop()
+                logger.warning("event=oauth_state_persist_failed path=%s", _clients_path())
+                raise RegistrationError(
+                    error="invalid_client_metadata",
+                    error_description="could not persist client registration",
+                ) from exc
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         redirect_uri = str(params.redirect_uri)
@@ -553,12 +701,12 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
         with self._lock:
             self._purge_expired_locked()
             now = time.time()
-            cutoff = now - CONSENT_FAILURE_WINDOW_SECONDS
-            self._consent_failures = [t for t in self._consent_failures if t >= cutoff]
-            if len(self._consent_failures) >= CONSENT_FAILURE_LIMIT:
+            pending = self._lookup_pending_locked(tx_id)
+            if pending is not None and self._consent_limited_locked(
+                tx_id=pending.tx_id, client_id=pending.client_id, now=now
+            ):
                 return None, "rate_limited"
 
-            pending = self._lookup_pending_locked(tx_id)
             replay = self._completed_redirect_locked(tx_id, now)
             if pending is None and replay is not None:
                 if deny:
@@ -589,7 +737,7 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
             if pending is None or not csrf_ok:
                 return None, "invalid"
             if not password_ok:
-                self._record_consent_failure_locked()
+                self._record_consent_failure_locked(tx_id=pending.tx_id, client_id=pending.client_id)
                 return None, "invalid"
 
             self._pending.pop(pending.tx_id, None)
@@ -637,7 +785,7 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
     async def load_refresh_token(self, client: OAuthClientInformationFull, refresh_token: str) -> RefreshToken | None:
         with self._lock:
             if self._purge_expired_locked():
-                self._persist_state_locked()
+                self._persist_purge_locked()
             token = self._refresh_tokens.get(refresh_token)
             if token is None or token.client_id != client.client_id:
                 return None
@@ -663,10 +811,13 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
                 )
             # Rotate: drop old refresh (+ paired access).
             old_access = self._refresh_to_access.get(stored.token)
-            self._forget_refresh_locked(stored.token)
-            if old_access:
-                self._access_tokens.pop(old_access, None)
-            return self._issue_tokens_locked(client, scopes=requested, resource=self.resource)
+            return self._issue_tokens_locked(
+                client,
+                scopes=requested,
+                resource=self.resource,
+                retire_refresh=stored.token,
+                retire_access=old_access,
+            )
 
     def _issue_tokens_locked(
         self,
@@ -674,7 +825,17 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
         *,
         scopes: list[str],
         resource: str | None,
+        retire_refresh: str | None = None,
+        retire_access: str | None = None,
     ) -> OAuthToken:
+        retired_refresh = self._refresh_tokens.get(retire_refresh) if retire_refresh else None
+        retired_access = self._access_tokens.get(retire_access) if retire_access else None
+        if retire_refresh:
+            self._forget_refresh_locked(retire_refresh)
+        if retire_access:
+            self._access_tokens.pop(retire_access, None)
+            self._access_to_refresh.pop(retire_access, None)
+
         now = int(time.time())
         access_value = secrets.token_urlsafe(32)
         refresh_value = secrets.token_urlsafe(32)
@@ -697,7 +858,23 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
         self._refresh_tokens[refresh_value] = refresh
         self._access_to_refresh[access_value] = refresh_value
         self._refresh_to_access[refresh_value] = access_value
-        self._persist_state_locked()
+        try:
+            self._persist_state_locked()
+        except OSError as exc:
+            self._forget_access_locked(access_value)
+            self._forget_refresh_locked(refresh_value)
+            if retired_refresh is not None:
+                self._refresh_tokens[retired_refresh.token] = retired_refresh
+            if retired_access is not None:
+                self._access_tokens[retired_access.token] = retired_access
+                if retired_refresh is not None:
+                    self._access_to_refresh[retired_access.token] = retired_refresh.token
+                    self._refresh_to_access[retired_refresh.token] = retired_access.token
+            logger.warning("event=oauth_state_persist_failed path=%s", _clients_path())
+            raise TokenError(
+                error="temporarily_unavailable",
+                error_description="could not persist tokens",
+            ) from exc
         return OAuthToken(
             access_token=access_value,
             token_type="Bearer",
@@ -709,7 +886,7 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
     async def load_access_token(self, token: str) -> AccessToken | None:
         with self._lock:
             if self._purge_expired_locked():
-                self._persist_state_locked()
+                self._persist_purge_locked()
             access = self._access_tokens.get(token)
             if access is None:
                 return None
@@ -734,7 +911,7 @@ class OwnerPasswordOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationC
                 if access:
                     self._access_tokens.pop(access, None)
                     self._access_to_refresh.pop(access, None)
-            self._persist_state_locked()
+            self._persist_purge_locked()
 
 
 def _security_headers() -> dict[str, str]:

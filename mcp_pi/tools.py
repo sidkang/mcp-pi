@@ -1,24 +1,31 @@
 """Pi-style filesystem and shell tools implemented directly against workspace_root."""
 from __future__ import annotations
 
+import asyncio
 import os
 import signal
-import subprocess
+import stat
+import threading
 from datetime import datetime, timezone
-from subprocess import SubprocessError
+from pathlib import Path
 from typing import Any, Final
 
 from typing_extensions import TypedDict
 
 from . import __version__
 from .paths import PathEscapeError, resolve_workspace_path, workspace_root_path
-from .sandbox import SandboxError, bash_preexec
-from .settings import SERVICE_NAME, Settings, subprocess_env
+from .sandbox import bash_preexec
+from .settings import SERVICE_NAME, Settings, bash_subprocess_env
 
-_MAX_BASH_OUTPUT_CHARS: Final[int] = 200_000
+_MAX_BASH_OUTPUT_BYTES: Final[int] = 50_000
 _MAX_BASH_TIMEOUT_SECONDS: Final[int] = 600
 _DEFAULT_BASH_TIMEOUT_MS: Final[int] = 120_000
-_BINARY_SAMPLE_BYTES: Final[int] = 8192
+_MAX_READ_BYTES: Final[int] = 5 * 1024 * 1024
+_MAX_WRITE_CHARS: Final[int] = 5 * 1024 * 1024
+_STREAM_CHUNK: Final[int] = 65_536
+
+_path_lock_guard = threading.Lock()
+_path_locks: dict[str, threading.RLock] = {}
 
 
 class ToolError(ValueError):
@@ -41,6 +48,32 @@ class BashResult(TypedDict):
     truncated: bool
 
 
+class _TailBuffer:
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self._buf = b""
+        self.dropped = 0
+
+    def write(self, data: bytes) -> None:
+        if not data:
+            return
+        self._buf += data
+        overflow = len(self._buf) - self.limit
+        if overflow > 0:
+            self.dropped += overflow
+            self._buf = self._buf[overflow:]
+
+    @property
+    def truncated(self) -> bool:
+        return self.dropped > 0
+
+    def text(self) -> str:
+        body = self._buf.decode("utf-8", errors="replace")
+        if not self.truncated:
+            return body
+        return f"...[truncated {self.dropped} bytes]\n{body}"
+
+
 def health(settings: Settings) -> HealthResult:
     return {
         "service": SERVICE_NAME,
@@ -51,14 +84,75 @@ def health(settings: Settings) -> HealthResult:
     }
 
 
-def _looks_binary(sample: bytes) -> bool:
-    if not sample:
+def _lock_for(path: Path) -> threading.RLock:
+    key = str(path)
+    with _path_lock_guard:
+        lock = _path_locks.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _path_locks[key] = lock
+        return lock
+
+
+def _looks_binary(raw: bytes) -> bool:
+    if not raw:
         return False
-    if b"\x00" in sample:
+    if b"\x00" in raw:
         return True
-    # High ratio of non-text control bytes (excluding common whitespace).
+    sample = raw[:8192]
     control = sum(1 for b in sample if b < 9 or (13 < b < 32) or b == 127)
     return (control / len(sample)) > 0.30
+
+
+def _require_regular_file(target: Path, *, path: str, must_exist: bool) -> os.stat_result | None:
+    try:
+        st = target.lstat()
+    except FileNotFoundError:
+        if must_exist:
+            raise ToolError(f"file not found: {path}") from None
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        raise ToolError(f"refusing to follow a dangling or replaced symlink: {path}")
+    if stat.S_ISDIR(st.st_mode):
+        raise ToolError(f"path is a directory; use bash (e.g. ls) instead: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ToolError(f"not a regular file: {path}")
+    return st
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _unique_start(haystack: str, needle: str) -> int:
+    starts: list[int] = []
+    index = 0
+    while True:
+        found = haystack.find(needle, index)
+        if found < 0:
+            break
+        starts.append(found)
+        index = found + 1
+    if len(starts) == 0:
+        raise ToolError("oldText matched 0 times; file left unchanged")
+    if len(starts) > 1:
+        raise ToolError(
+            f"oldText matched {len(starts)} times including overlapping starts (must be unique); file left unchanged"
+        )
+    return starts[0]
 
 
 def read_file(
@@ -68,51 +162,51 @@ def read_file(
     offset: int | None = None,
     limit: int | None = None,
 ) -> str:
-    target = resolve_workspace_path(settings.workspace_root, path)
-    if not target.exists():
-        raise ToolError(f"file not found: {path}")
-    if target.is_dir():
-        raise ToolError(f"path is a directory; use bash (e.g. ls) instead: {path}")
-    if not target.is_file():
-        raise ToolError(f"not a regular file: {path}")
-
-    raw = target.read_bytes()
-    sample = raw[:_BINARY_SAMPLE_BYTES]
-    if _looks_binary(sample):
-        raise ToolError(f"refusing to read binary or nul-heavy file: {path}")
-
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ToolError(f"file is not valid UTF-8 text: {path}") from exc
-
-    lines = text.splitlines(keepends=True)
     start = 0 if offset is None else offset
     if start < 0:
         raise ToolError("offset must be >= 0")
     if limit is not None and limit < 0:
         raise ToolError("limit must be >= 0")
-    end = len(lines) if limit is None else min(len(lines), start + limit)
-    selected = lines[start:end]
-    header = f"# {path} lines {start + 1}-{end} of {len(lines)}\n"
-    return header + "".join(selected)
+
+    target = resolve_workspace_path(settings.workspace_root, path)
+    with _lock_for(target):
+        st = _require_regular_file(target, path=path, must_exist=True)
+        assert st is not None
+        if st.st_size > _MAX_READ_BYTES:
+            raise ToolError(f"file exceeds {_MAX_READ_BYTES} byte read limit: {path}")
+
+        raw = target.read_bytes()
+        if _looks_binary(raw):
+            raise ToolError(f"refusing to read binary or nul-heavy file: {path}")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ToolError(f"file is not valid UTF-8 text: {path}") from exc
+
+        lines = text.splitlines(keepends=True)
+        end = len(lines) if limit is None else min(len(lines), start + limit)
+        selected = lines[start:end]
+        header = f"# {path} lines {start + 1}-{end} of {len(lines)}\n"
+        return header + "".join(selected)
 
 
 def write_file(settings: Settings, path: str, content: str) -> str:
+    if len(content) > _MAX_WRITE_CHARS:
+        raise ToolError(f"content exceeds {_MAX_WRITE_CHARS} character write limit")
     target = resolve_workspace_path(settings.workspace_root, path)
     root = workspace_root_path(settings.workspace_root)
     if target == root:
         raise ToolError("cannot write the workspace root itself")
-    if target.exists() and target.is_dir():
-        raise ToolError(f"path is a directory: {path}")
-
     parent = target.parent
     try:
         parent.relative_to(root)
     except ValueError as exc:
         raise PathEscapeError(f"parent path escapes workspace root: {path}") from exc
-    parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
+
+    with _lock_for(target):
+        _require_regular_file(target, path=path, must_exist=False)
+        parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write_bytes(target, content.encode("utf-8"))
     return f"wrote {len(content)} characters to {path}"
 
 
@@ -133,41 +227,113 @@ def _normalize_edits(edits: list[dict[str, Any]]) -> list[tuple[str, str]]:
 
 def edit_file(settings: Settings, path: str, edits: list[dict[str, Any]]) -> str:
     target = resolve_workspace_path(settings.workspace_root, path)
-    if not target.exists():
-        raise ToolError(f"file not found: {path}")
-    if target.is_dir():
-        raise ToolError(f"path is a directory: {path}")
-    if not target.is_file():
-        raise ToolError(f"not a regular file: {path}")
-
-    try:
-        original = target.read_text(encoding="utf-8")
-    except UnicodeDecodeError as exc:
-        raise ToolError(f"file is not valid UTF-8 text: {path}") from exc
-
     pairs = _normalize_edits(edits)
     if not pairs:
         raise ToolError("edits must not be empty")
 
-    current = original
-    for index, (old, new) in enumerate(pairs):
-        count = current.count(old)
-        if count == 0:
-            raise ToolError(f"edits[{index}].oldText matched 0 times; file left unchanged")
-        if count > 1:
-            raise ToolError(
-                f"edits[{index}].oldText matched {count} times (must be unique); file left unchanged"
-            )
-        current = current.replace(old, new, 1)
+    with _lock_for(target):
+        _require_regular_file(target, path=path, must_exist=True)
+        raw = target.read_bytes()
+        if _looks_binary(raw):
+            raise ToolError(f"refusing to edit binary or nul-heavy file: {path}")
+        try:
+            original = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ToolError(f"file is not valid UTF-8 text: {path}") from exc
 
-    target.write_text(current, encoding="utf-8")
+        current = original
+        for index, (old, new) in enumerate(pairs):
+            try:
+                _unique_start(current, old)
+            except ToolError as exc:
+                raise ToolError(f"edits[{index}].{exc}") from exc
+            current = current.replace(old, new, 1)
+
+        _atomic_write_bytes(target, current.encode("utf-8"))
     return f"applied {len(pairs)} edit(s) to {path}"
 
 
-def _truncate(text: str, limit: int = _MAX_BASH_OUTPUT_CHARS) -> tuple[str, bool]:
-    if len(text) <= limit:
-        return text, False
-    return text[:limit] + f"\n...[truncated {len(text) - limit} chars]", True
+def _validate_timeout_ms(timeout_ms: int) -> float:
+    if timeout_ms <= 0:
+        raise ToolError("timeout_ms must be > 0")
+    if timeout_ms > _MAX_BASH_TIMEOUT_SECONDS * 1000:
+        raise ToolError(f"timeout_ms must be <= {_MAX_BASH_TIMEOUT_SECONDS * 1000}")
+    return timeout_ms / 1000.0
+
+
+async def _pump(stream: asyncio.StreamReader | None, buf: _TailBuffer) -> None:
+    if stream is None:
+        return
+    while True:
+        chunk = await stream.read(_STREAM_CHUNK)
+        if not chunk:
+            return
+        buf.write(chunk)
+
+
+async def bash_async(
+    settings: Settings,
+    command: str,
+    *,
+    timeout_ms: int = _DEFAULT_BASH_TIMEOUT_MS,
+) -> BashResult:
+    if not isinstance(command, str) or not command.strip():
+        raise ToolError("command must be a non-empty string")
+    wait_seconds = _validate_timeout_ms(timeout_ms)
+    root = workspace_root_path(settings.workspace_root)
+    root.mkdir(parents=True, exist_ok=True)
+    out_buf = _TailBuffer(_MAX_BASH_OUTPUT_BYTES)
+    err_buf = _TailBuffer(_MAX_BASH_OUTPUT_BYTES)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "bash",
+            "--noprofile",
+            "--norc",
+            "-c",
+            command,
+            cwd=str(root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=bash_subprocess_env(root),
+            start_new_session=True,
+            preexec_fn=bash_preexec(str(root)),
+        )
+    except OSError as exc:
+        raise ToolError(f"bash sandbox failed: {exc}") from exc
+
+    out_task = asyncio.create_task(_pump(proc.stdout, out_buf))
+    err_task = asyncio.create_task(_pump(proc.stderr, err_buf))
+    timed_out = False
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=wait_seconds)
+    except asyncio.TimeoutError:
+        timed_out = True
+        if proc.pid is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=1.0)
+        except asyncio.TimeoutError:
+            pass
+    try:
+        await asyncio.wait_for(asyncio.gather(out_task, err_task), timeout=1.0)
+    except asyncio.TimeoutError:
+        out_task.cancel()
+        err_task.cancel()
+
+    stderr_text = err_buf.text()
+    if timed_out:
+        suffix = f"\ncommand timed out after {timeout_ms}ms"
+        stderr_text = (stderr_text + suffix) if stderr_text else suffix.lstrip("\n")
+    return {
+        "exit_code": None if timed_out else proc.returncode,
+        "stdout": out_buf.text(),
+        "stderr": stderr_text,
+        "timed_out": timed_out,
+        "truncated": out_buf.truncated or err_buf.truncated,
+    }
 
 
 def bash(
@@ -176,56 +342,8 @@ def bash(
     *,
     timeout_ms: int = _DEFAULT_BASH_TIMEOUT_MS,
 ) -> BashResult:
-    if not isinstance(command, str) or not command.strip():
-        raise ToolError("command must be a non-empty string")
-    if timeout_ms <= 0:
-        raise ToolError("timeout_ms must be > 0")
-
-    root = workspace_root_path(settings.workspace_root)
-    root.mkdir(parents=True, exist_ok=True)
-
-    wait_seconds = min(timeout_ms / 1000.0 + 1.0, float(_MAX_BASH_TIMEOUT_SECONDS))
-    # Non-login: Landlock does not allow /root, and bash -lc would warn
-    # "bash: /root/.profile: Permission denied" on every call. PATH comes
-    # from the process environment, not a profile.
-    popen_kwargs: dict[str, Any] = {
-        "args": ["bash", "--noprofile", "--norc", "-c", command],
-        "cwd": str(root),
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "text": True,
-        "start_new_session": True,
-        "env": subprocess_env(),
-        "preexec_fn": bash_preexec(str(root)),
-    }
     try:
-        proc = subprocess.Popen(**popen_kwargs)
-    except SubprocessError as exc:
-        raise ToolError(f"bash sandbox failed: {exc}") from exc
-    timed_out = False
-    try:
-        stdout, stderr = proc.communicate(timeout=wait_seconds)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        stdout, stderr = proc.communicate()
-        return {
-            "exit_code": None,
-            "stdout": _truncate(stdout or "")[0],
-            "stderr": _truncate((stderr or "") + f"\ncommand timed out after {timeout_ms}ms")[0],
-            "timed_out": True,
-            "truncated": False,
-        }
-
-    out, out_trunc = _truncate(stdout or "")
-    err, err_trunc = _truncate(stderr or "")
-    return {
-        "exit_code": proc.returncode,
-        "stdout": out,
-        "stderr": err,
-        "timed_out": timed_out,
-        "truncated": out_trunc or err_trunc,
-    }
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(bash_async(settings, command, timeout_ms=timeout_ms))
+    raise ToolError("bash() cannot be used from a running event loop; use bash_async")

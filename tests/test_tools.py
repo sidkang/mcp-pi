@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import re
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
 from mcp_pi.paths import PathEscapeError, resolve_workspace_path
-from mcp_pi.settings import Settings
-from mcp_pi.tools import ToolError, bash, edit_file, health, read_file, write_file
+from mcp_pi.settings import Settings, bash_subprocess_env
+from mcp_pi.tools import ToolError, bash, bash_async, edit_file, health, read_file, write_file
 
 
 def _settings(tmp_path: Path) -> Settings:
@@ -191,3 +194,116 @@ def test_read_cannot_open_oauth_data_dir(tmp_path: Path) -> None:
             secret_dir.rmdir()
         except OSError:
             pass
+
+
+def test_read_rejects_fifo(tmp_path: Path) -> None:
+    cfg = _settings(tmp_path)
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    with pytest.raises(ToolError, match="regular file"):
+        read_file(cfg, "pipe")
+    with pytest.raises(ToolError, match="regular file"):
+        write_file(cfg, "pipe", "nope")
+
+
+def test_read_validates_offset_before_io_and_caps_size(tmp_path: Path) -> None:
+    cfg = _settings(tmp_path)
+    with pytest.raises(ToolError, match="offset"):
+        read_file(cfg, "missing.txt", offset=-1)
+    big = tmp_path / "big.txt"
+    big.write_bytes(b"a" * (5 * 1024 * 1024 + 1))
+    with pytest.raises(ToolError, match="read limit"):
+        read_file(cfg, "big.txt")
+
+
+def test_write_edit_preserve_crlf_and_bom(tmp_path: Path) -> None:
+    cfg = _settings(tmp_path)
+    write_file(cfg, "crlf.txt", "alpha\r\nbeta\r\n")
+    raw = (tmp_path / "crlf.txt").read_bytes()
+    assert raw == b"alpha\r\nbeta\r\n"
+    edit_file(cfg, "crlf.txt", [{"oldText": "beta", "newText": "BETA"}])
+    assert (tmp_path / "crlf.txt").read_bytes() == b"alpha\r\nBETA\r\n"
+    write_file(cfg, "bom.txt", "\ufeffhello")
+    assert (tmp_path / "bom.txt").read_bytes().startswith(b"\xef\xbb\xbf")
+
+
+def test_edit_rejects_overlapping_unique_match(tmp_path: Path) -> None:
+    cfg = _settings(tmp_path)
+    write_file(cfg, "aaa.txt", "aaa")
+    with pytest.raises(ToolError, match="overlapping"):
+        edit_file(cfg, "aaa.txt", [{"oldText": "aa", "newText": "bb"}])
+    assert (tmp_path / "aaa.txt").read_text(encoding="utf-8") == "aaa"
+
+
+def test_concurrent_edits_do_not_clobber(tmp_path: Path) -> None:
+    cfg = _settings(tmp_path)
+    write_file(cfg, "f.txt", "A B")
+    errors: list[BaseException] = []
+
+    def apply(old: str, new: str) -> None:
+        try:
+            edit_file(cfg, "f.txt", [{"oldText": old, "newText": new}])
+        except BaseException as exc:  # noqa: BLE001 — collect for the parent thread
+            errors.append(exc)
+
+    first = threading.Thread(target=apply, args=("A", "AA"))
+    second = threading.Thread(target=apply, args=("B", "BB"))
+    first.start()
+    second.start()
+    first.join()
+    second.join()
+    assert errors == []
+    assert (tmp_path / "f.txt").read_text(encoding="utf-8") == "AA BB"
+
+
+def test_bash_timeout_over_max_is_rejected(tmp_path: Path) -> None:
+    with pytest.raises(ToolError, match="timeout_ms"):
+        bash(_settings(tmp_path), "true", timeout_ms=600_001)
+
+
+def test_bash_decodes_invalid_utf8(tmp_path: Path) -> None:
+    result = bash(_settings(tmp_path), r"printf '\xff'")
+    assert result["exit_code"] == 0
+    assert result["stdout"]
+
+
+def test_bash_truncates_tail_and_sets_flag(tmp_path: Path) -> None:
+    result = bash(
+        _settings(tmp_path),
+        "python3 -c 'import sys; sys.stdout.buffer.write(b\"x\" * 80_000)'",
+    )
+    assert result["exit_code"] == 0
+    assert result["truncated"] is True
+    assert result["stdout"].startswith("...[truncated")
+    assert result["stdout"].endswith("x" * 50)
+
+
+def test_bash_env_is_allowlisted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "should-not-leak")
+    monkeypatch.setenv("MCP_PI_OAUTH_OWNER_PASSWORD", "test-owner-password-ok")
+    result = bash(_settings(tmp_path), "printenv")
+    assert result["exit_code"] == 0
+    assert "should-not-leak" not in result["stdout"]
+    assert "AWS_SECRET_ACCESS_KEY" not in result["stdout"]
+    env = bash_subprocess_env(tmp_path)
+    assert env["HOME"] == str(tmp_path.resolve())
+    assert env["PWD"] == str(tmp_path.resolve())
+    assert "MCP_PI_OAUTH_OWNER_PASSWORD" not in env
+
+
+def test_bash_sleep_does_not_block_event_loop(tmp_path: Path) -> None:
+    cfg = _settings(tmp_path)
+
+    async def inner() -> None:
+        sleeper = asyncio.create_task(bash_async(cfg, "sleep 0.6", timeout_ms=2000))
+        started = time.perf_counter()
+        await asyncio.sleep(0.05)
+        assert time.perf_counter() - started < 0.3
+        ping = await bash_async(cfg, "echo ping", timeout_ms=2000)
+        assert ping["exit_code"] == 0
+        assert "ping" in ping["stdout"]
+        slept = await sleeper
+        assert slept["timed_out"] is False
+        assert slept["exit_code"] == 0
+
+    asyncio.run(inner())

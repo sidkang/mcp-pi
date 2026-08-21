@@ -1,6 +1,7 @@
 """FastMCP Streamable HTTP server with Pi-style coding tools."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import sys
 from importlib.resources import files
@@ -15,7 +16,7 @@ from pydantic import AnyHttpUrl
 from .oauth import build_oauth_provider, register_oauth_http_routes
 from .paths import PathEscapeError
 from .settings import SERVICE_NAME, Settings, is_loopback_bind, load_settings
-from .tools import ToolError, bash, edit_file, health, read_file, write_file
+from .tools import ToolError, bash_async, edit_file, health, read_file, write_file
 
 logger = logging.getLogger(__name__)
 INSTRUCTIONS_RESOURCE = "INSTRUCTIONS.md"
@@ -89,30 +90,30 @@ def build_server(settings: Settings | None = None) -> FastMCP:
         return dict(health(cfg))
 
     @server.tool(name="read", description="Read a text file under the workspace root.")
-    def read_tool(path: str, offset: int | None = None, limit: int | None = None) -> str:
+    async def read_tool(path: str, offset: int | None = None, limit: int | None = None) -> str:
         try:
-            return read_file(cfg, path, offset=offset, limit=limit)
+            return await asyncio.to_thread(read_file, cfg, path, offset=offset, limit=limit)
         except (ToolError, PathEscapeError, OSError) as exc:
             raise FastMCPToolError(_error_text(exc)) from exc
 
     @server.tool(name="write", description="Create or overwrite a text file under the workspace root.")
-    def write_tool(path: str, content: str) -> str:
+    async def write_tool(path: str, content: str) -> str:
         try:
-            return write_file(cfg, path, content)
+            return await asyncio.to_thread(write_file, cfg, path, content)
         except (ToolError, PathEscapeError, OSError) as exc:
             raise FastMCPToolError(_error_text(exc)) from exc
 
     @server.tool(name="edit", description="Apply unique string replacements to a text file under the workspace.")
-    def edit_tool(path: str, edits: list[dict[str, str]]) -> str:
+    async def edit_tool(path: str, edits: list[dict[str, str]]) -> str:
         try:
-            return edit_file(cfg, path, edits)
+            return await asyncio.to_thread(edit_file, cfg, path, edits)
         except (ToolError, PathEscapeError, OSError) as exc:
             raise FastMCPToolError(_error_text(exc)) from exc
 
     @server.tool(name="bash", description="Run a shell command with cwd at the workspace root.")
-    def bash_tool(command: str, timeout_ms: int = 120_000) -> dict[str, Any]:
+    async def bash_tool(command: str, timeout_ms: int = 120_000) -> dict[str, Any]:
         try:
-            return dict(bash(cfg, command, timeout_ms=timeout_ms))
+            return dict(await bash_async(cfg, command, timeout_ms=timeout_ms))
         except (ToolError, PathEscapeError, OSError) as exc:
             raise FastMCPToolError(_error_text(exc)) from exc
 

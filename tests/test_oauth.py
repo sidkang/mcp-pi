@@ -16,6 +16,12 @@ from starlette.testclient import TestClient
 from mcp_pi.server import build_server
 from mcp_pi.settings import SettingsError, load_settings
 
+
+@pytest.fixture(autouse=True)
+def _isolate_oauth_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MCP_PI_OAUTH_CLIENTS_PATH", str(tmp_path / ".oauth-clients.json"))
+
+
 _PASSWORD = "test-owner-password-ok"
 _REDIRECT = "https://chatgpt.com/connector/oauth/callback"
 _HOST = "mcp.example.com"
@@ -604,3 +610,181 @@ def test_oauth_state_v1_list_still_loads_clients(tmp_path: Path, monkeypatch: py
         )
         assert authorize.status_code == 302
         assert "/consent?tx=" in authorize.headers["location"]
+
+
+def _provider() -> object:
+    from mcp_pi.oauth import OwnerPasswordOAuthProvider
+    from mcp_pi.settings import DEFAULT_OAUTH_REDIRECT_HOSTS
+
+    return OwnerPasswordOAuthProvider(
+        issuer=_ORIGIN,
+        resource=f"{_ORIGIN}/mcp",
+        owner_password=_PASSWORD,
+        redirect_hosts=DEFAULT_OAUTH_REDIRECT_HOSTS,
+    )
+
+
+def _dcr_client(client_id: str, *, issued_at: int) -> object:
+    from mcp.shared.auth import OAuthClientInformationFull
+
+    return OAuthClientInformationFull.model_validate(
+        {
+            "client_id": client_id,
+            "client_secret": "secret-secret-secret",
+            "redirect_uris": [_REDIRECT],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "client_secret_post",
+            "client_name": client_id,
+            "client_id_issued_at": issued_at,
+        }
+    )
+
+
+def test_corrupt_oauth_state_is_quarantined_not_wiped(tmp_path: Path) -> None:
+    from mcp_pi.oauth import OwnerPasswordOAuthProvider
+    from mcp_pi.settings import DEFAULT_OAUTH_REDIRECT_HOSTS
+
+    store = tmp_path / ".oauth-clients.json"
+    original = "{not-json"
+    store.write_text(original, encoding="utf-8")
+    with pytest.raises(RuntimeError, match="corrupt"):
+        OwnerPasswordOAuthProvider(
+            issuer=_ORIGIN,
+            resource=f"{_ORIGIN}/mcp",
+            owner_password=_PASSWORD,
+            redirect_hosts=DEFAULT_OAUTH_REDIRECT_HOSTS,
+        )
+    assert store.read_text(encoding="utf-8") == original
+    quarantined = list(tmp_path.glob(".oauth-clients.json.corrupt-*"))
+    assert quarantined
+
+
+def test_unsupported_oauth_state_version_fails_closed(tmp_path: Path) -> None:
+    from mcp_pi.oauth import OwnerPasswordOAuthProvider
+    from mcp_pi.settings import DEFAULT_OAUTH_REDIRECT_HOSTS
+
+    store = tmp_path / ".oauth-clients.json"
+    payload = json.dumps({"version": 99, "clients": []})
+    store.write_text(payload, encoding="utf-8")
+    with pytest.raises(RuntimeError, match="unsupported"):
+        OwnerPasswordOAuthProvider(
+            issuer=_ORIGIN,
+            resource=f"{_ORIGIN}/mcp",
+            owner_password=_PASSWORD,
+            redirect_hosts=DEFAULT_OAUTH_REDIRECT_HOSTS,
+        )
+    assert store.read_text(encoding="utf-8") == payload
+
+
+def test_consent_ticket_key_is_not_password_derived(tmp_path: Path) -> None:
+    provider = _provider()
+    derived = hashlib.sha256(b"mcp-pi-consent-v1|" + _PASSWORD.encode("utf-8")).digest()
+    assert provider._ticket_key != derived
+    key_path = tmp_path / "consent-ticket.key"
+    assert key_path.is_file()
+    assert key_path.stat().st_mode & 0o777 == 0o600
+    assert key_path.read_bytes()[:32] == provider._ticket_key
+    again = _provider()
+    assert again._ticket_key == provider._ticket_key
+
+
+def test_issue_tokens_rolls_back_when_persist_fails() -> None:
+    from mcp.server.auth.provider import TokenError
+
+    provider = _provider()
+    client = _dcr_client("cid-persist", issued_at=1)
+    provider._clients[client.client_id] = client
+
+    def boom() -> None:
+        raise OSError("disk full")
+
+    provider._persist_state_locked = boom  # type: ignore[method-assign]
+    with pytest.raises(TokenError, match="persist"):
+        provider._issue_tokens_locked(client, scopes=[], resource=provider.resource)
+    assert provider._access_tokens == {}
+    assert provider._refresh_tokens == {}
+
+
+def test_dcr_evicts_oldest_idle_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from mcp.server.auth.provider import RegistrationError
+    from mcp_pi import oauth as oauth_mod
+
+    monkeypatch.setattr(oauth_mod, "MAX_CLIENTS", 2)
+    provider = _provider()
+    first = _dcr_client("idle-old", issued_at=1)
+    second = _dcr_client("idle-new", issued_at=2)
+    third = _dcr_client("idle-third", issued_at=3)
+    asyncio.run(provider.register_client(first))
+    asyncio.run(provider.register_client(second))
+    asyncio.run(provider.register_client(third))
+    assert "idle-old" not in provider._clients
+    assert "idle-new" in provider._clients
+    assert "idle-third" in provider._clients
+
+    live_a = _dcr_client("live-a", issued_at=4)
+    live_b = _dcr_client("live-b", issued_at=5)
+    provider._clients.clear()
+    asyncio.run(provider.register_client(live_a))
+    asyncio.run(provider.register_client(live_b))
+    provider._issue_tokens_locked(live_a, scopes=[], resource=provider.resource)
+    provider._issue_tokens_locked(live_b, scopes=[], resource=provider.resource)
+    with pytest.raises(RegistrationError, match="limit"):
+        asyncio.run(provider.register_client(_dcr_client("live-c", issued_at=6)))
+
+
+def test_consent_failures_are_per_client_not_global(tmp_path: Path) -> None:
+    cfg = load_settings(env=_oauth_env(tmp_path))
+    app = build_server(cfg).streamable_http_app()
+
+    def start_consent(http) -> tuple[str, str]:
+        created = _register(http)
+        assert created.status_code == 201
+        _verifier, challenge = _pkce()
+        authorize = http.get(
+            "/authorize",
+            params={
+                "response_type": "code",
+                "client_id": created.json()["client_id"],
+                "redirect_uri": _REDIRECT,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "state": "rate",
+                "resource": f"{_ORIGIN}/mcp",
+            },
+            follow_redirects=False,
+        )
+        tx = parse_qs(urlparse(authorize.headers["location"]).query)["tx"][0]
+        page = http.get(f"/consent?tx={tx}")
+        csrf = re.search(r'name="csrf" value="([^"]+)"', page.text)
+        assert csrf is not None
+        return tx, csrf.group(1)
+
+    with TestClient(app) as http:
+        tx_a, csrf_a = start_consent(http)
+        statuses = []
+        for _ in range(10):
+            response = http.post(
+                "/consent",
+                data={"tx": tx_a, "csrf": csrf_a, "password": "wrong-password-xx", "action": "allow"},
+                follow_redirects=False,
+            )
+            statuses.append(response.status_code)
+        assert 401 in statuses
+        locked = http.post(
+            "/consent",
+            data={"tx": tx_a, "csrf": csrf_a, "password": _PASSWORD, "action": "allow"},
+            follow_redirects=False,
+        )
+        assert locked.status_code == 429
+
+        tx_b, csrf_b = start_consent(http)
+        good = http.post(
+            "/consent",
+            data={"tx": tx_b, "csrf": csrf_b, "password": _PASSWORD, "action": "allow"},
+            follow_redirects=False,
+        )
+        assert good.status_code == 200
+        assert "code=" in _continue_url(good)

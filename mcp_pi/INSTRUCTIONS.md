@@ -14,4 +14,4 @@ You are operating inside a container workspace. Guest root is `/workspace` (or t
 
 - Stay inside the workspace. File tools reject path escape (including symlink escape).
 - `bash` runs as the same uid as the server (container 0 = host dockerd user on this box) so workspace files stay owned by that user. The subprocess is Landlock-restricted and cannot read `/data`. It is still not a full jail (network, same-workspace files).
-- Internet ingress/tunnel/OAuth is external to mcp-pi. Host/Origin allowlists are DNS-rebinding protection only, not authentication.
+- This process is the OAuth authorization server and resource server. Host/Origin allowlists are DNS-rebinding protection only; Bearer tokens are authentication. Ingress/tunnel in front of mcp-pi is not an auth substitute.

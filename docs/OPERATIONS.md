@@ -48,6 +48,8 @@ When `MCP_PI_PUBLIC_HOST` + `MCP_PI_PUBLIC_ORIGIN` are set:
 - mcp-pi is both Authorization Server and Resource Server (single-user).
 - Dynamic Client Registration (`/register`) is enabled for ChatGPT.
 - DCR clients, access tokens, and refresh tokens persist to `/data/.oauth-clients.json` (`/workspace/host/data/mcp-pi/.oauth-clients.json` on the host). Recreating **only** mcp-pi should keep ChatGPT's connector without a new Allow, as long as the refresh token has not expired (30 days). Authorization codes and in-flight consent rows stay in memory. ChatGPT refreshes access tokens by itself; the owner does not need a periodic Allow.
+- Consent tickets are HMAC-signed with `/data/consent-ticket.key` (random 32 bytes, mode `0600`), independent of the owner password. A missing or unreadable state file fails closed; corrupt JSON is copied to `*.corrupt-<timestamp>` and left in place (startup refuses to wipe it).
+- `read` / `write` / `edit` run off the event loop; `bash` is asyncio. Output is tailed to 50_000 bytes. `timeout_ms` is a hard cap of 600_000 (10 minutes) and is not silently truncated.
 
 ### ChatGPT connector form
 
@@ -92,4 +94,4 @@ Process liveness: container running + TCP accept on `mcp-pi:8765` from another c
 
 ## Shell note
 
-`bash` uses the container user and workspace cwd. File tools confine paths; the shell itself cannot be fully jailed inside the process. Treat the container as the sandbox.
+`bash` uses the container user and workspace cwd, with an allow-listed environment (`PATH`, `HOME`/`PWD` at the workspace, locale, `TERM`, and similar). File tools confine paths and reject FIFOs/devices; `bash` itself is Landlock'd but not a full jail. Treat the container as the sandbox.
