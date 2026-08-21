@@ -23,8 +23,9 @@ logger = logging.getLogger(__name__)
 INSTRUCTIONS_RESOURCE = "INSTRUCTIONS.md"
 READ_TOOL_DESCRIPTION = (
     "Read a file. Supports text and images (jpg, png, gif, webp, bmp). "
-    "Images are returned as attachments. For text files, output is truncated to "
-    "2000 lines or 50KB (whichever is hit first). offset is a 1-indexed line number. "
+    "Images are returned as attachments. For text files, file content is limited to "
+    "2000 lines or 51200 bytes (whichever is hit first); a continuation footer is "
+    "added separately. offset is a 1-indexed line number (minimum 1). "
     "Use offset/limit for large files. When you need the full file, continue with offset until complete."
 )
 
@@ -108,11 +109,11 @@ def build_server(settings: Settings | None = None) -> FastMCP:
         path: str,
         offset: Annotated[
             int | None,
-            Field(description="Line number to start reading from (1-indexed)"),
+            Field(ge=1, description="Line number to start reading from (1-indexed)"),
         ] = None,
         limit: Annotated[
             int | None,
-            Field(description="Maximum number of lines to read"),
+            Field(ge=1, description="Maximum number of lines to read"),
         ] = None,
     ) -> Any:
         try:

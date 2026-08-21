@@ -6,16 +6,18 @@ import os
 import signal
 import stat
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Iterator
 
 from typing_extensions import TypedDict
 
 from . import __version__
 from .paths import PathEscapeError, resolve_workspace_path, workspace_root_path
 from .sandbox import bash_preexec
+from .secure_open import open_workspace_file, relative_under_root
 from .settings import SERVICE_NAME, Settings, bash_subprocess_env
 
 _MAX_BASH_OUTPUT_BYTES: Final[int] = 50_000
@@ -29,7 +31,7 @@ _STREAM_CHUNK: Final[int] = 65_536
 _PNG_SIGNATURE: Final[bytes] = b"\x89PNG\r\n\x1a\n"
 
 _path_lock_guard = threading.Lock()
-_path_locks: dict[str, threading.RLock] = {}
+_path_locks: dict[str, tuple[threading.RLock, int]] = {}
 
 
 class ToolError(ValueError):
@@ -98,14 +100,30 @@ def health(settings: Settings) -> HealthResult:
     }
 
 
-def _lock_for(path: Path) -> threading.RLock:
+@contextmanager
+def _lock_for(path: Path | str) -> Iterator[None]:
     key = str(path)
     with _path_lock_guard:
-        lock = _path_locks.get(key)
-        if lock is None:
-            lock = threading.RLock()
-            _path_locks[key] = lock
-        return lock
+        lock, held = _path_locks.get(key, (threading.RLock(), 0))
+        _path_locks[key] = (lock, held + 1)
+    try:
+        with lock:
+            yield
+    finally:
+        with _path_lock_guard:
+            current = _path_locks.get(key)
+            if current is None:
+                return
+            same_lock, held = current
+            if held <= 1:
+                _path_locks.pop(key, None)
+            else:
+                _path_locks[key] = (same_lock, held - 1)
+
+
+def active_path_lock_count() -> int:
+    with _path_lock_guard:
+        return len(_path_locks)
 
 
 def _looks_binary(raw: bytes) -> bool:
@@ -113,9 +131,8 @@ def _looks_binary(raw: bytes) -> bool:
         return False
     if b"\x00" in raw:
         return True
-    sample = raw[:8192]
-    control = sum(1 for b in sample if b < 9 or (13 < b < 32) or b == 127)
-    return (control / len(sample)) > 0.30
+    control = sum(1 for b in raw if b < 9 or (13 < b < 32) or b == 127)
+    return (control / len(raw)) > 0.30
 
 
 def _require_regular_file(target: Path, *, path: str, must_exist: bool) -> os.stat_result | None:
@@ -167,14 +184,6 @@ def _unique_start(haystack: str, needle: str) -> int:
             f"oldText matched {len(starts)} times including overlapping starts (must be unique); file left unchanged"
         )
     return starts[0]
-
-
-def _format_size(byte_count: int) -> str:
-    if byte_count < 1024:
-        return f"{byte_count}B"
-    if byte_count < 1024 * 1024:
-        return f"{byte_count / 1024:.1f}KB"
-    return f"{byte_count / (1024 * 1024):.1f}MB"
 
 
 def _split_lines_for_counting(content: str) -> list[str]:
@@ -246,13 +255,27 @@ def _detect_image_mime(raw: bytes) -> str | None:
         return "image/jpeg"
     if raw.startswith(_PNG_SIGNATURE):
         return "image/png"
-    if raw.startswith(b"GIF"):
+    if raw.startswith((b"GIF87a", b"GIF89a")):
         return "image/gif"
     if len(raw) >= 12 and raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
         return "image/webp"
-    if raw.startswith(b"BM"):
+    if raw.startswith(b"BM") and len(raw) >= 26:
         return "image/bmp"
     return None
+
+
+def _read_fd(fd: int, size: int) -> bytes:
+    if size <= 0:
+        return b""
+    remaining = size
+    chunks: list[bytes] = []
+    while remaining > 0:
+        chunk = os.read(fd, min(remaining, 1024 * 1024))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def read_file(
@@ -267,14 +290,27 @@ def read_file(
     if limit is not None and limit < 1:
         raise ToolError("limit must be >= 1")
 
-    target = resolve_workspace_path(settings.workspace_root, path)
-    with _lock_for(target):
-        st = _require_regular_file(target, path=path, must_exist=True)
-        assert st is not None
-        if st.st_size > _MAX_READ_BYTES:
-            raise ToolError(f"file exceeds {_MAX_READ_BYTES} byte read limit: {path}")
-
-        raw = target.read_bytes()
+    rel = relative_under_root(settings.workspace_root, path)
+    with _lock_for(rel):
+        try:
+            fd = open_workspace_file(settings.workspace_root, path)
+        except FileNotFoundError:
+            raise ToolError(f"file not found: {path}") from None
+        except PathEscapeError:
+            raise
+        except OSError as exc:
+            raise ToolError(f"cannot read {path}: {exc.strerror}") from exc
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                raise ToolError(f"path is a directory; use bash (e.g. ls) instead: {path}")
+            if not stat.S_ISREG(st.st_mode):
+                raise ToolError(f"not a regular file: {path}")
+            if st.st_size > _MAX_READ_BYTES:
+                raise ToolError(f"file exceeds {_MAX_READ_BYTES} byte read limit: {path}")
+            raw = _read_fd(fd, st.st_size)
+        finally:
+            os.close(fd)
         mime = _detect_image_mime(raw)
         if mime is not None:
             return ReadResult(text=f"Read image file [{mime}]", mime_type=mime, image=raw)
@@ -304,12 +340,12 @@ def read_file(
 
         truncation = _truncate_head(selected)
         if truncation["first_line_exceeds"]:
-            first_size = _format_size(len(all_lines[start_line].encode("utf-8")))
+            first_size = len(all_lines[start_line].encode("utf-8"))
             return ReadResult(
                 text=(
-                    f"[Line {start_display} is {first_size}, exceeds "
-                    f"{_format_size(_DEFAULT_READ_MAX_BYTES)} limit. "
-                    f"Use bash: sed -n '{start_display}p' {path} | head -c {_DEFAULT_READ_MAX_BYTES}]"
+                    f"[Line {start_display} is {first_size} bytes, exceeds the "
+                    f"{_DEFAULT_READ_MAX_BYTES}-byte read limit. "
+                    "Use a byte-range reader if you need part of this line.]"
                 ),
                 truncated=True,
             )
@@ -325,7 +361,7 @@ def read_file(
             else:
                 output += (
                     f"\n\n[Showing lines {start_display}-{end_display} of {total_file_lines} "
-                    f"({_format_size(_DEFAULT_READ_MAX_BYTES)} limit). "
+                    f"({_DEFAULT_READ_MAX_BYTES}-byte limit). "
                     f"Use offset={next_offset} to continue.]"
                 )
             return ReadResult(text=output, truncated=True)
@@ -344,6 +380,7 @@ def read_file(
 def write_file(settings: Settings, path: str, content: str) -> str:
     if len(content) > _MAX_WRITE_CHARS:
         raise ToolError(f"content exceeds {_MAX_WRITE_CHARS} character write limit")
+    rel = relative_under_root(settings.workspace_root, path)
     target = resolve_workspace_path(settings.workspace_root, path)
     root = workspace_root_path(settings.workspace_root)
     if target == root:
@@ -354,7 +391,7 @@ def write_file(settings: Settings, path: str, content: str) -> str:
     except ValueError as exc:
         raise PathEscapeError(f"parent path escapes workspace root: {path}") from exc
 
-    with _lock_for(target):
+    with _lock_for(rel):
         _require_regular_file(target, path=path, must_exist=False)
         parent.mkdir(parents=True, exist_ok=True)
         _atomic_write_bytes(target, content.encode("utf-8"))
@@ -377,12 +414,13 @@ def _normalize_edits(edits: list[dict[str, Any]]) -> list[tuple[str, str]]:
 
 
 def edit_file(settings: Settings, path: str, edits: list[dict[str, Any]]) -> str:
+    rel = relative_under_root(settings.workspace_root, path)
     target = resolve_workspace_path(settings.workspace_root, path)
     pairs = _normalize_edits(edits)
     if not pairs:
         raise ToolError("edits must not be empty")
 
-    with _lock_for(target):
+    with _lock_for(rel):
         _require_regular_file(target, path=path, must_exist=True)
         raw = target.read_bytes()
         if _looks_binary(raw):
