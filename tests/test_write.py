@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import os
 import signal
+import stat
+import threading
 from pathlib import Path
 
 import pytest
@@ -149,26 +151,17 @@ def test_write_follows_in_workspace_symlink(tmp_path: Path) -> None:
     assert (tmp_path / "link.txt").is_symlink()
 
 
-def test_write_parent_fd_is_stable_if_path_is_replaced(tmp_path: Path) -> None:
-    from mcp_pi.secure_open import atomic_replace_in_dir, ensure_dir_beneath
-
+def test_write_openat2_confines_after_parent_replaced_with_symlink(tmp_path: Path) -> None:
     keep = tmp_path / "keep"
     keep.mkdir()
     outside = tmp_path.parent / "outside-write-swap"
     outside.mkdir()
-    root_fd = os.open(str(tmp_path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    try:
-        parent_fd = ensure_dir_beneath(root_fd, "keep")
-        try:
-            keep.rename(tmp_path / "keep.real")
-            (tmp_path / "keep").symlink_to(outside)
-            atomic_replace_in_dir(parent_fd, "file.txt", b"safe-bytes")
-        finally:
-            os.close(parent_fd)
-    finally:
-        os.close(root_fd)
-    assert (tmp_path / "keep.real" / "file.txt").read_bytes() == b"safe-bytes"
+    keep.rename(tmp_path / "keep.real")
+    (tmp_path / "keep").symlink_to(outside)
+    with pytest.raises(PathEscapeError):
+        write_file(_cfg(tmp_path), "keep/file.txt", "LEAK\n")
     assert not (outside / "file.txt").exists()
+    assert not (tmp_path / "keep.real" / "file.txt").exists()
 
 
 def test_mcp_write_schema_documents_create_overwrite(tmp_path: Path) -> None:
@@ -232,3 +225,55 @@ def test_mcp_write_call_creates_file(tmp_path: Path) -> None:
         text = body["result"]["content"][0]["text"]
         assert "wrote 6 characters" in text
     assert (tmp_path / "note.txt").read_text(encoding="utf-8") == "alpha\n"
+
+
+def test_write_lock_normalizes_dot_and_dotdot(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path)
+    (tmp_path / "d").mkdir()
+    payloads = ["A" * 50_000, "B" * 50_000]
+    errors: list[BaseException] = []
+
+    def _write(path: str, data: str) -> None:
+        try:
+            write_file(cfg, path, data)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    first = threading.Thread(target=_write, args=("./alias.txt", payloads[0]))
+    second = threading.Thread(target=_write, args=("d/../alias.txt", payloads[1]))
+    first.start()
+    second.start()
+    first.join()
+    second.join()
+    assert errors == []
+    final = (tmp_path / "alias.txt").read_text(encoding="utf-8")
+    assert final in payloads
+
+
+def test_write_preserves_mode_on_overwrite(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path)
+    write_file(cfg, "tool.sh", "echo old\n")
+    (tmp_path / "tool.sh").chmod(0o755)
+    write_file(cfg, "tool.sh", "echo new\n")
+    mode = stat.S_IMODE((tmp_path / "tool.sh").stat().st_mode)
+    assert mode == 0o755
+    assert (tmp_path / "tool.sh").read_text(encoding="utf-8") == "echo new\n"
+
+    write_file(cfg, "secret.env", "old\n")
+    (tmp_path / "secret.env").chmod(0o600)
+    write_file(cfg, "secret.env", "new\n")
+    mode = stat.S_IMODE((tmp_path / "secret.env").stat().st_mode)
+    assert mode == 0o600
+
+
+def test_write_preserves_trailing_space_filename(tmp_path: Path) -> None:
+    name = "spaced.txt "
+    write_file(_cfg(tmp_path), name, "x\n")
+    assert (tmp_path / name).read_bytes() == b"x\n"
+    assert not (tmp_path / "spaced.txt").exists()
+
+
+def test_write_dotdot_does_not_create_unused_parent(tmp_path: Path) -> None:
+    write_file(_cfg(tmp_path), "ghost/../target.txt", "ok\n")
+    assert (tmp_path / "target.txt").read_text(encoding="utf-8") == "ok\n"
+    assert not (tmp_path / "ghost").exists()

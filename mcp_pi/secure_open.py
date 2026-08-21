@@ -2,8 +2,7 @@
 
 Linux ``openat2(RESOLVE_BENEATH)`` resolves the whole path in one syscall
 against a directory fd. Callers then ``fstat``/``read``/``write`` that same
-fd (or ``renameat`` into a parent fd) so a concurrent symlink swap cannot
-change the inode after the check.
+fd so a concurrent symlink swap cannot change the inode after the check.
 """
 from __future__ import annotations
 
@@ -11,7 +10,6 @@ import ctypes
 import errno
 import os
 import stat
-import threading
 from pathlib import Path
 
 from .paths import PathEscapeError, workspace_root_path
@@ -38,30 +36,26 @@ class _OpenHow(ctypes.Structure):
 
 
 def relative_under_root(workspace_root: str, user_path: str) -> str:
-    """Return a path suitable for openat2 from the workspace directory fd.
+    """Return a lexical relative path suitable for openat2 from the workspace fd.
 
-    Relative paths are returned as given so the kernel, not Python, walks
-    each component under ``RESOLVE_BENEATH``. Absolute paths must lexically
-    stay inside the root and are converted to a relative openat2 operand.
-    Lexical ``..`` that would leave the root is rejected before the syscall.
+    Matches Pi/Node ``path.resolve``: ``.`` / ``..`` are collapsed, and the
+    result is used both as the mutation-lock key and as the openat2 operand.
+    The path is not stripped — trailing spaces are a valid filename.
     """
     if "\x00" in user_path:
         raise PathEscapeError("path contains NUL")
-    cleaned = user_path.strip()
-    if not cleaned:
+    if user_path == "":
         raise PathEscapeError("path is empty")
     root = workspace_root_path(workspace_root)
-    raw = Path(cleaned)
+    raw = Path(user_path)
     candidate = raw if raw.is_absolute() else (root / raw)
     lexical = Path(os.path.normpath(str(candidate)))
     try:
         rel = lexical.relative_to(root)
     except ValueError as exc:
         raise PathEscapeError(f"path escapes workspace root: {user_path}") from exc
-    if raw.is_absolute():
-        text = rel.as_posix()
-        return "." if text == "." else text
-    return cleaned
+    text = rel.as_posix()
+    return "." if text == "." else text
 
 
 def open_workspace_file(workspace_root: str, user_path: str) -> int:
@@ -139,98 +133,50 @@ def ensure_dir_beneath(root_fd: int, rel: str) -> int:
     return _openat2(root_fd, "/".join(acc), flags=flags, resolve=resolve)
 
 
-def atomic_replace_in_dir(parent_fd: int, name: str, data: bytes) -> None:
-    """Write ``data`` as ``name`` in ``parent_fd`` via tmp + ``renameat`` + fsync."""
-    if "/" in name or name in {".", "..", ""}:
-        raise PathEscapeError(f"invalid write name: {name}")
-    tmp = f".{name}.{os.getpid()}.{threading.get_ident()}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC
-    fd = os.open(tmp, flags, 0o644, dir_fd=parent_fd)
-    try:
-        try:
-            _write_all(fd, data)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.rename(tmp, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-        tmp = ""
-        os.fsync(parent_fd)
-    finally:
-        if tmp:
-            try:
-                os.unlink(tmp, dir_fd=parent_fd)
-            except OSError:
-                pass
-
-
 def write_workspace_bytes(workspace_root: str, user_path: str, data: bytes) -> None:
     """Create or overwrite ``user_path`` beneath the workspace.
 
-    Parent directories are created with ``mkdirat`` + ``openat2``. Regular
-    files are replaced atomically in the parent directory fd. Existing
-    in-workspace symlinks are followed with ``openat2(RESOLVE_BENEATH)``
-    and written in place so the link itself is not replaced.
+    Pi's ``write`` is ``mkdir`` + ``writeFile`` (O_CREAT|O_TRUNC, follows
+    in-workspace dest symlinks, keeps the target inode/mode). Parents are
+    created with ``mkdirat`` + ``openat2(RESOLVE_BENEATH)``; the file itself
+    is opened the same way so a parent symlink swap cannot escape.
     """
     rel = relative_under_root(workspace_root, user_path)
     if rel in {".", ""}:
         raise PathEscapeError("cannot write the workspace root itself")
-    parent_rel, name = split_parent_name(rel)
+    parent_rel, _name = split_parent_name(rel)
     root = workspace_root_path(workspace_root)
     root_fd = os.open(str(root), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         parent_fd = ensure_dir_beneath(root_fd, parent_rel)
+        os.close(parent_fd)
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_TRUNC
+            | os.O_CLOEXEC
+            | os.O_NONBLOCK
+            | os.O_NOCTTY
+        )
+        fd = _openat2(
+            root_fd,
+            rel,
+            flags=flags,
+            resolve=RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
+            mode=0o644,
+        )
         try:
-            _replace_or_follow_write(root_fd, parent_fd, rel, name, data)
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                raise IsADirectoryError(rel)
+            if not stat.S_ISREG(st.st_mode):
+                raise NotRegularFileError(errno.EINVAL, "not a regular file", rel)
+            _write_all(fd, data)
+            os.fsync(fd)
         finally:
-            os.close(parent_fd)
+            os.close(fd)
     finally:
         os.close(root_fd)
-
-
-def _replace_or_follow_write(
-    root_fd: int,
-    parent_fd: int,
-    rel: str,
-    name: str,
-    data: bytes,
-) -> None:
-    try:
-        st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        st = None
-    if st is not None and stat.S_ISLNK(st.st_mode):
-        _write_openat2_trunc(root_fd, rel, data)
-        return
-    if st is not None:
-        if stat.S_ISDIR(st.st_mode):
-            raise IsADirectoryError(name)
-        if not stat.S_ISREG(st.st_mode):
-            raise NotRegularFileError(errno.EINVAL, "not a regular file", name)
-    atomic_replace_in_dir(parent_fd, name, data)
-
-
-def _write_openat2_trunc(root_fd: int, rel: str, data: bytes) -> None:
-    flags = os.O_WRONLY | os.O_TRUNC | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY
-    fd = _openat2(
-        root_fd,
-        rel,
-        flags=flags,
-        resolve=RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
-    )
-    try:
-        st = os.fstat(fd)
-        if stat.S_ISDIR(st.st_mode):
-            raise IsADirectoryError(rel)
-        if not stat.S_ISREG(st.st_mode):
-            raise NotRegularFileError(
-                errno.EINVAL,
-                "not a regular file",
-                rel,
-            )
-        _write_all(fd, data)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -242,13 +188,15 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[written:]
 
 
-def _openat2(dir_fd: int, pathname: str, *, flags: int, resolve: int) -> int:
-    how = _OpenHow(flags=flags, mode=0, resolve=resolve)
+def _openat2(dir_fd: int, pathname: str, *, flags: int, resolve: int, mode: int = 0) -> int:
+    how = _OpenHow(flags=flags, mode=mode, resolve=resolve)
     encoded = os.fsencode(pathname)
     native = getattr(os, "openat2", None)
     if native is not None:
         try:
-            return int(native(dir_fd, pathname, {"flags": flags, "mode": 0, "resolve": resolve}))
+            return int(
+                native(dir_fd, pathname, {"flags": flags, "mode": mode, "resolve": resolve})
+            )
         except TypeError:
             pass
         except OSError as exc:
