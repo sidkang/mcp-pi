@@ -119,6 +119,8 @@ def test_bash_hello_world(tmp_path: Path):
     assert result["exit_code"] == 0
     assert "hello-world" in result["stdout"]
     assert result["timed_out"] is False
+    assert "/root/.profile" not in (result["stderr"] or "")
+    assert "Permission denied" not in (result["stderr"] or "")
 
 
 def test_bash_timeout(tmp_path: Path):

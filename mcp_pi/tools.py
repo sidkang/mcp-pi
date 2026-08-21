@@ -185,9 +185,11 @@ def bash(
     root.mkdir(parents=True, exist_ok=True)
 
     wait_seconds = min(timeout_ms / 1000.0 + 1.0, float(_MAX_BASH_TIMEOUT_SECONDS))
-    # Prefer login-ish PATH when profiles exist; -lc is intentional for coding agents.
+    # Non-login: Landlock does not allow /root, and bash -lc would warn
+    # "bash: /root/.profile: Permission denied" on every call. PATH comes
+    # from the process environment, not a profile.
     popen_kwargs: dict[str, Any] = {
-        "args": ["bash", "-lc", command],
+        "args": ["bash", "--noprofile", "--norc", "-c", command],
         "cwd": str(root),
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
