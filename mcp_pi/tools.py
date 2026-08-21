@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
+import math
 import os
 import signal
 import stat
+import tempfile
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -25,12 +28,12 @@ from .secure_open import (
 )
 from .settings import SERVICE_NAME, Settings, bash_subprocess_env
 
-_MAX_BASH_OUTPUT_BYTES: Final[int] = 50_000
 _MAX_BASH_TIMEOUT_SECONDS: Final[int] = 600
-_DEFAULT_BASH_TIMEOUT_MS: Final[int] = 120_000
 _MAX_READ_BYTES: Final[int] = 5 * 1024 * 1024
 _DEFAULT_READ_MAX_LINES: Final[int] = 2000
 _DEFAULT_READ_MAX_BYTES: Final[int] = 50 * 1024
+_DEFAULT_BASH_MAX_LINES: Final[int] = 2000
+_DEFAULT_BASH_MAX_BYTES: Final[int] = 50 * 1024
 _MAX_WRITE_CHARS: Final[int] = 5 * 1024 * 1024
 _STREAM_CHUNK: Final[int] = 65_536
 _PNG_SIGNATURE: Final[bytes] = b"\x89PNG\r\n\x1a\n"
@@ -61,38 +64,16 @@ class HealthResult(TypedDict):
     workspace_root: str
 
 
-class BashResult(TypedDict):
-    exit_code: int | None
-    stdout: str
-    stderr: str
-    timed_out: bool
+@dataclass
+class _TruncationResult:
+    content: str
     truncated: bool
-
-
-class _TailBuffer:
-    def __init__(self, limit: int) -> None:
-        self.limit = limit
-        self._buf = b""
-        self.dropped = 0
-
-    def write(self, data: bytes) -> None:
-        if not data:
-            return
-        self._buf += data
-        overflow = len(self._buf) - self.limit
-        if overflow > 0:
-            self.dropped += overflow
-            self._buf = self._buf[overflow:]
-
-    @property
-    def truncated(self) -> bool:
-        return self.dropped > 0
-
-    def text(self) -> str:
-        body = self._buf.decode("utf-8", errors="replace")
-        if not self.truncated:
-            return body
-        return f"...[truncated {self.dropped} bytes]\n{body}"
+    truncated_by: str | None
+    total_lines: int
+    total_bytes: int
+    output_lines: int
+    output_bytes: int
+    last_line_partial: bool
 
 
 def health(settings: Settings) -> HealthResult:
@@ -495,37 +476,258 @@ def edit_file(settings: Settings, path: str, edits: list[dict[str, Any]]) -> str
     return f"Successfully replaced {len(pairs)} block(s) in {path}."
 
 
-def _validate_timeout_ms(timeout_ms: int) -> float:
-    if timeout_ms <= 0:
-        raise ToolError("timeout_ms must be > 0")
-    if timeout_ms > _MAX_BASH_TIMEOUT_SECONDS * 1000:
-        raise ToolError(f"timeout_ms must be <= {_MAX_BASH_TIMEOUT_SECONDS * 1000}")
-    return timeout_ms / 1000.0
+def _utf8_byte_length(content: str) -> int:
+    return len(content.encode("utf-8"))
 
 
-async def _pump(stream: asyncio.StreamReader | None, buf: _TailBuffer) -> None:
+def _split_lines_for_counting(content: str) -> list[str]:
+    if not content:
+        return []
+    lines = content.split("\n")
+    if content.endswith("\n"):
+        lines.pop()
+    return lines
+
+
+def _format_size(byte_count: int) -> str:
+    if byte_count < 1024:
+        return f"{byte_count}B"
+    if byte_count < 1024 * 1024:
+        return f"{byte_count / 1024:.1f}KB"
+    return f"{byte_count / (1024 * 1024):.1f}MB"
+
+
+def _format_timeout_seconds(timeout: float) -> str:
+    if timeout == int(timeout):
+        return str(int(timeout))
+    return str(timeout)
+
+
+def _truncate_string_to_bytes_from_end(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    chunk = raw[-max_bytes:]
+    index = 0
+    while index < len(chunk) and (chunk[index] & 0xC0) == 0x80:
+        index += 1
+    return chunk[index:].decode("utf-8")
+
+
+def _trim_to_last_utf8_bytes(text: str, max_bytes: int) -> str:
+    return _truncate_string_to_bytes_from_end(text, max_bytes)
+
+
+def _sanitize_binary_output(text: str) -> str:
+    kept: list[str] = []
+    for char in text:
+        code = ord(char)
+        if code in (0x09, 0x0A, 0x0D):
+            kept.append(char)
+            continue
+        if code <= 0x1F:
+            continue
+        if 0xFFF9 <= code <= 0xFFFB:
+            continue
+        kept.append(char)
+    return "".join(kept)
+
+
+def _truncate_tail(
+    content: str,
+    *,
+    max_lines: int = _DEFAULT_BASH_MAX_LINES,
+    max_bytes: int = _DEFAULT_BASH_MAX_BYTES,
+) -> _TruncationResult:
+    total_bytes = _utf8_byte_length(content)
+    lines = _split_lines_for_counting(content)
+    total_lines = len(lines)
+    if total_lines <= max_lines and total_bytes <= max_bytes:
+        return _TruncationResult(
+            content=content,
+            truncated=False,
+            truncated_by=None,
+            total_lines=total_lines,
+            total_bytes=total_bytes,
+            output_lines=total_lines,
+            output_bytes=total_bytes,
+            last_line_partial=False,
+        )
+    output_lines_arr: list[str] = []
+    output_bytes_count = 0
+    truncated_by = "lines"
+    last_line_partial = False
+    for index in range(len(lines) - 1, -1, -1):
+        if len(output_lines_arr) >= max_lines:
+            break
+        line = lines[index]
+        line_bytes = _utf8_byte_length(line) + (1 if output_lines_arr else 0)
+        if output_bytes_count + line_bytes > max_bytes:
+            truncated_by = "bytes"
+            if not output_lines_arr:
+                truncated_line = _truncate_string_to_bytes_from_end(line, max_bytes)
+                output_lines_arr.insert(0, truncated_line)
+                output_bytes_count = _utf8_byte_length(truncated_line)
+                last_line_partial = True
+            break
+        output_lines_arr.insert(0, line)
+        output_bytes_count += line_bytes
+    if len(output_lines_arr) >= max_lines and output_bytes_count <= max_bytes:
+        truncated_by = "lines"
+    output_content = "\n".join(output_lines_arr)
+    return _TruncationResult(
+        content=output_content,
+        truncated=True,
+        truncated_by=truncated_by,
+        total_lines=total_lines,
+        total_bytes=total_bytes,
+        output_lines=len(output_lines_arr),
+        output_bytes=_utf8_byte_length(output_content),
+        last_line_partial=last_line_partial,
+    )
+
+
+def _truncation_footer(
+    truncation: _TruncationResult,
+    full_output_path: str,
+    last_line_bytes: int,
+) -> str:
+    start_line = truncation.total_lines - truncation.output_lines + 1
+    end_line = truncation.total_lines
+    if truncation.last_line_partial:
+        return (
+            f"[Showing last {_format_size(truncation.output_bytes)} of line {end_line} "
+            f"(line is {_format_size(last_line_bytes)}). Full output: {full_output_path}]"
+        )
+    if truncation.truncated_by == "lines":
+        return (
+            f"[Showing lines {start_line}-{end_line} of {truncation.total_lines}. "
+            f"Full output: {full_output_path}]"
+        )
+    return (
+        f"[Showing lines {start_line}-{end_line} of {truncation.total_lines} "
+        f"({_format_size(_DEFAULT_BASH_MAX_BYTES)} limit). Full output: {full_output_path}]"
+    )
+
+
+def _append_status(output_text: str, status: str) -> str:
+    return f"{output_text}\n\n{status}" if output_text else status
+
+
+def _validate_timeout_seconds(timeout: float | None) -> float | None:
+    if timeout is None:
+        return None
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ToolError("Invalid timeout: must be a finite number of seconds")
+    if timeout > _MAX_BASH_TIMEOUT_SECONDS:
+        raise ToolError(f"Invalid timeout: maximum is {_MAX_BASH_TIMEOUT_SECONDS} seconds")
+    return timeout
+
+
+class _BashCapture:
+    def __init__(self, root: Path) -> None:
+        self._root = root
+        self.tail = ""
+        self.total_bytes = 0
+        self.completed_lines = 0
+        self.has_open_line = False
+        self.current_line_bytes = 0
+        self.full_output_path: Path | None = None
+        self._full_fp: Any = None
+
+    def feed(self, text: str) -> None:
+        text = _sanitize_binary_output(text).replace("\r", "")
+        if not text:
+            return
+        text_bytes = _utf8_byte_length(text)
+        self.total_bytes += text_bytes
+        self.completed_lines += text.count("\n")
+        last_nl = text.rfind("\n")
+        if last_nl >= 0:
+            trailing = text[last_nl + 1 :]
+            self.current_line_bytes = _utf8_byte_length(trailing)
+            self.has_open_line = bool(trailing)
+        else:
+            self.current_line_bytes += text_bytes
+            self.has_open_line = True
+        self.tail += text
+        over = (
+            self.total_bytes > _DEFAULT_BASH_MAX_BYTES
+            or (self.completed_lines + int(self.has_open_line)) > _DEFAULT_BASH_MAX_LINES
+        )
+        if over and self._full_fp is None:
+            self._open_full(self.tail)
+        elif self._full_fp is not None:
+            self._full_fp.write(text)
+        self.tail = _trim_to_last_utf8_bytes(self.tail, _DEFAULT_BASH_MAX_BYTES * 2)
+
+    def _open_full(self, initial: str) -> None:
+        fd, name = tempfile.mkstemp(prefix="bash-", suffix=".log", dir=str(self._root))
+        self.full_output_path = Path(name)
+        self._full_fp = os.fdopen(fd, "w", encoding="utf-8")
+        self._full_fp.write(initial)
+
+    def close(self) -> None:
+        if self._full_fp is not None:
+            self._full_fp.close()
+            self._full_fp = None
+
+    def finish(self) -> tuple[str, str | None, int]:
+        total_lines = self.completed_lines + int(self.has_open_line)
+        truncated = (
+            total_lines > _DEFAULT_BASH_MAX_LINES or self.total_bytes > _DEFAULT_BASH_MAX_BYTES
+        )
+        if truncated and self.full_output_path is None:
+            self._open_full(self.tail)
+        self.close()
+        tail_trunc = _truncate_tail(self.tail)
+        if not truncated:
+            return self.tail, None, self.current_line_bytes
+        truncated_by = tail_trunc.truncated_by
+        if truncated_by is None:
+            truncated_by = "bytes" if self.total_bytes > _DEFAULT_BASH_MAX_BYTES else "lines"
+        result = _TruncationResult(
+            content=tail_trunc.content,
+            truncated=True,
+            truncated_by=truncated_by,
+            total_lines=total_lines,
+            total_bytes=self.total_bytes,
+            output_lines=tail_trunc.output_lines,
+            output_bytes=tail_trunc.output_bytes,
+            last_line_partial=tail_trunc.last_line_partial,
+        )
+        rel = self.full_output_path.name if self.full_output_path is not None else "bash.log"
+        output = result.content
+        output = f"{output}\n\n{_truncation_footer(result, rel, self.current_line_bytes)}"
+        return output, rel, self.current_line_bytes
+
+
+async def _pump_bash(stream: asyncio.StreamReader | None, capture: _BashCapture) -> None:
     if stream is None:
         return
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
     while True:
         chunk = await stream.read(_STREAM_CHUNK)
         if not chunk:
+            capture.feed(decoder.decode(b"", final=True))
             return
-        buf.write(chunk)
+        capture.feed(decoder.decode(chunk))
 
 
 async def bash_async(
     settings: Settings,
     command: str,
     *,
-    timeout_ms: int = _DEFAULT_BASH_TIMEOUT_MS,
-) -> BashResult:
-    if not isinstance(command, str) or not command.strip():
-        raise ToolError("command must be a non-empty string")
-    wait_seconds = _validate_timeout_ms(timeout_ms)
+    timeout: float | None = None,
+) -> str:
+    if not isinstance(command, str):
+        raise ToolError("command must be a string")
+    wait_seconds = _validate_timeout_seconds(timeout)
     root = workspace_root_path(settings.workspace_root)
     root.mkdir(parents=True, exist_ok=True)
-    out_buf = _TailBuffer(_MAX_BASH_OUTPUT_BYTES)
-    err_buf = _TailBuffer(_MAX_BASH_OUTPUT_BYTES)
+    capture = _BashCapture(root)
     try:
         proc = await asyncio.create_subprocess_exec(
             "bash",
@@ -535,7 +737,7 @@ async def bash_async(
             command,
             cwd=str(root),
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
             env=bash_subprocess_env(root),
             start_new_session=True,
             preexec_fn=bash_preexec(str(root)),
@@ -543,11 +745,13 @@ async def bash_async(
     except OSError as exc:
         raise ToolError(f"bash sandbox failed: {exc}") from exc
 
-    out_task = asyncio.create_task(_pump(proc.stdout, out_buf))
-    err_task = asyncio.create_task(_pump(proc.stderr, err_buf))
+    pump_task = asyncio.create_task(_pump_bash(proc.stdout, capture))
     timed_out = False
     try:
-        await asyncio.wait_for(proc.wait(), timeout=wait_seconds)
+        if wait_seconds is None:
+            await proc.wait()
+        else:
+            await asyncio.wait_for(proc.wait(), timeout=wait_seconds)
     except asyncio.TimeoutError:
         timed_out = True
         if proc.pid is not None:
@@ -560,32 +764,34 @@ async def bash_async(
         except asyncio.TimeoutError:
             pass
     try:
-        await asyncio.wait_for(asyncio.gather(out_task, err_task), timeout=1.0)
+        await asyncio.wait_for(pump_task, timeout=1.0)
     except asyncio.TimeoutError:
-        out_task.cancel()
-        err_task.cancel()
-
-    stderr_text = err_buf.text()
+        pump_task.cancel()
+        try:
+            await pump_task
+        except asyncio.CancelledError:
+            pass
+    try:
+        output_text, _full_path, _last_line_bytes = capture.finish()
+    finally:
+        capture.close()
     if timed_out:
-        suffix = f"\ncommand timed out after {timeout_ms}ms"
-        stderr_text = (stderr_text + suffix) if stderr_text else suffix.lstrip("\n")
-    return {
-        "exit_code": None if timed_out else proc.returncode,
-        "stdout": out_buf.text(),
-        "stderr": stderr_text,
-        "timed_out": timed_out,
-        "truncated": out_buf.truncated or err_buf.truncated,
-    }
+        label = _format_timeout_seconds(timeout) if timeout is not None else "unknown"
+        raise ToolError(_append_status(output_text, f"Command timed out after {label} seconds"))
+    exit_code = proc.returncode
+    if exit_code not in (0, None):
+        raise ToolError(_append_status(output_text, f"Command exited with code {exit_code}"))
+    return output_text or "(no output)"
 
 
 def bash(
     settings: Settings,
     command: str,
     *,
-    timeout_ms: int = _DEFAULT_BASH_TIMEOUT_MS,
-) -> BashResult:
+    timeout: float | None = None,
+) -> str:
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(bash_async(settings, command, timeout_ms=timeout_ms))
+        return asyncio.run(bash_async(settings, command, timeout=timeout))
     raise ToolError("bash() cannot be used from a running event loop; use bash_async")

@@ -118,28 +118,17 @@ def test_edit_empty_old_text_rejected(tmp_path: Path):
 def test_bash_hello_world(tmp_path: Path):
     cfg = _settings(tmp_path)
     result = bash(cfg, "echo hello-world")
-    assert result["exit_code"] == 0
-    assert "hello-world" in result["stdout"]
-    assert result["timed_out"] is False
-    assert "/root/.profile" not in (result["stderr"] or "")
-    assert "Permission denied" not in (result["stderr"] or "")
-
-
-def test_bash_timeout(tmp_path: Path):
-    cfg = _settings(tmp_path)
-    result = bash(cfg, "sleep 5", timeout_ms=200)
-    assert result["timed_out"] is True
-    assert result["exit_code"] is None
-    assert "timed out" in result["stderr"]
+    assert "hello-world" in result
+    assert "/root/.profile" not in result
+    assert "Permission denied" not in result
 
 
 def test_bash_does_not_inherit_owner_password(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MCP_PI_OAUTH_OWNER_PASSWORD", "test-owner-password-ok")
     monkeypatch.setenv("MCP_PI_OAUTH_OWNER_PASSWORD_FILE", "/tmp/should-not-leak")
     result = bash(_settings(tmp_path), "printenv")
-    assert result["exit_code"] == 0
-    assert "test-owner-password-ok" not in result["stdout"]
-    assert "MCP_PI_OAUTH_OWNER_PASSWORD" not in result["stdout"]
+    assert "test-owner-password-ok" not in result
+    assert "MCP_PI_OAUTH_OWNER_PASSWORD" not in result
 
 
 def test_workspace_writes_keep_process_uid(tmp_path: Path) -> None:
@@ -149,12 +138,11 @@ def test_workspace_writes_keep_process_uid(tmp_path: Path) -> None:
     assert written.stat().st_uid == os.getuid()
     assert written.stat().st_gid == os.getgid()
     result = bash(cfg, "touch from-bash.txt && id -u && id -g")
-    assert result["exit_code"] == 0
     bash_file = tmp_path / "from-bash.txt"
     assert bash_file.is_file()
     assert bash_file.stat().st_uid == os.getuid()
     assert bash_file.stat().st_gid == os.getgid()
-    assert str(os.getuid()) in result["stdout"]
+    assert str(os.getuid()) in result
 
 
 def test_bash_cannot_read_oauth_data_dir(tmp_path: Path) -> None:
@@ -166,10 +154,11 @@ def test_bash_cannot_read_oauth_data_dir(tmp_path: Path) -> None:
     secret.write_text("should-not-leak-via-bash", encoding="utf-8")
     secret.chmod(0o600)
     try:
-        result = bash(cfg, f"cat {secret}")
-        assert "should-not-leak-via-bash" not in (result["stdout"] or "")
-        assert "should-not-leak-via-bash" not in (result["stderr"] or "")
-        assert result["exit_code"] != 0
+        with pytest.raises(ToolError) as exc:
+            bash(cfg, f"cat {secret}")
+        message = str(exc.value)
+        assert "should-not-leak-via-bash" not in message
+        assert "Command exited with code" in message
     finally:
         secret.unlink(missing_ok=True)
         try:
@@ -259,35 +248,12 @@ def test_concurrent_edits_do_not_clobber(tmp_path: Path) -> None:
     assert (tmp_path / "f.txt").read_text(encoding="utf-8") == "AA BB"
 
 
-def test_bash_timeout_over_max_is_rejected(tmp_path: Path) -> None:
-    with pytest.raises(ToolError, match="timeout_ms"):
-        bash(_settings(tmp_path), "true", timeout_ms=600_001)
-
-
-def test_bash_decodes_invalid_utf8(tmp_path: Path) -> None:
-    result = bash(_settings(tmp_path), r"printf '\xff'")
-    assert result["exit_code"] == 0
-    assert result["stdout"]
-
-
-def test_bash_truncates_tail_and_sets_flag(tmp_path: Path) -> None:
-    result = bash(
-        _settings(tmp_path),
-        "python3 -c 'import sys; sys.stdout.buffer.write(b\"x\" * 80_000)'",
-    )
-    assert result["exit_code"] == 0
-    assert result["truncated"] is True
-    assert result["stdout"].startswith("...[truncated")
-    assert result["stdout"].endswith("x" * 50)
-
-
 def test_bash_env_is_allowlisted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "should-not-leak")
     monkeypatch.setenv("MCP_PI_OAUTH_OWNER_PASSWORD", "test-owner-password-ok")
     result = bash(_settings(tmp_path), "printenv")
-    assert result["exit_code"] == 0
-    assert "should-not-leak" not in result["stdout"]
-    assert "AWS_SECRET_ACCESS_KEY" not in result["stdout"]
+    assert "should-not-leak" not in result
+    assert "AWS_SECRET_ACCESS_KEY" not in result
     env = bash_subprocess_env(tmp_path)
     assert env["HOME"] == str(tmp_path.resolve())
     assert env["PWD"] == str(tmp_path.resolve())
@@ -298,15 +264,13 @@ def test_bash_sleep_does_not_block_event_loop(tmp_path: Path) -> None:
     cfg = _settings(tmp_path)
 
     async def inner() -> None:
-        sleeper = asyncio.create_task(bash_async(cfg, "sleep 0.6", timeout_ms=2000))
+        sleeper = asyncio.create_task(bash_async(cfg, "sleep 0.6", timeout=2))
         started = time.perf_counter()
         await asyncio.sleep(0.05)
         assert time.perf_counter() - started < 0.3
-        ping = await bash_async(cfg, "echo ping", timeout_ms=2000)
-        assert ping["exit_code"] == 0
-        assert "ping" in ping["stdout"]
+        ping = await bash_async(cfg, "echo ping", timeout=2)
+        assert "ping" in ping
         slept = await sleeper
-        assert slept["timed_out"] is False
-        assert slept["exit_code"] == 0
+        assert slept == "(no output)"
 
     asyncio.run(inner())

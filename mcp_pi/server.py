@@ -38,6 +38,11 @@ EDIT_TOOL_DESCRIPTION = (
     "lines, merge them into one edit instead of emitting overlapping edits. Do not include large "
     "unchanged regions just to connect distant changes."
 )
+BASH_TOOL_DESCRIPTION = (
+    "Execute a bash command in the current working directory. Returns stdout and stderr. "
+    "Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, "
+    "full output is saved to a temp file. Optionally provide a timeout in seconds."
+)
 
 
 class EditReplacement(BaseModel):
@@ -176,10 +181,20 @@ def build_server(settings: Settings | None = None) -> FastMCP:
         except (ToolError, PathEscapeError, OSError) as exc:
             raise FastMCPToolError(_error_text(exc)) from exc
 
-    @server.tool(name="bash", description="Run a shell command with cwd at the workspace root.")
-    async def bash_tool(command: str, timeout_ms: int = 120_000) -> dict[str, Any]:
+    @server.tool(name="bash", description=BASH_TOOL_DESCRIPTION)
+    async def bash_tool(
+        command: Annotated[str, Field(description="Bash command to execute")],
+        timeout: Annotated[
+            float | None,
+            Field(
+                default=None,
+                gt=0,
+                description="Timeout in seconds (optional, no default timeout)",
+            ),
+        ] = None,
+    ) -> str:
         try:
-            return dict(await bash_async(cfg, command, timeout_ms=timeout_ms))
+            return await bash_async(cfg, command, timeout=timeout)
         except (ToolError, PathEscapeError, OSError) as exc:
             raise FastMCPToolError(_error_text(exc)) from exc
 
